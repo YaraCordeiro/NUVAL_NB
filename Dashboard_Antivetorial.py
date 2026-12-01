@@ -1,5 +1,4 @@
 import datetime
-import io
 import os
 import unicodedata
 import numpy as np
@@ -16,7 +15,7 @@ st.set_page_config(
     layout="wide",
 )
 
-# Paleta de Cores
+# Paleta de Cores Especificada
 HEX_PRIMARY = "#E84A27"    # Laranja
 HEX_SECONDARY = "#8C1D40"  # Vinho
 HEX_TEXT = "#2C3E50"       # Cinza Escuro
@@ -110,10 +109,9 @@ st.markdown(
 )
 
 # ----------------------------------------------------
-# 2. CARREGAMENTO E OTIMIZAÇÃO DOS DADOS (PARQUET)
+# 2. CARREGAMENTO E OTIMIZAÇÃO DOS DADOS
 # ----------------------------------------------------
 DIRETORIO_SCRIPT = os.path.dirname(os.path.abspath(__file__))
-CAMINHO_PARQUET = os.path.join(DIRETORIO_SCRIPT, "Planilha_Tratada_Antivetorial.parquet")
 
 def normalizar_chave(texto):
     """Remove acentos apenas para busca de chaves internas mantendo o texto original intacto."""
@@ -141,15 +139,14 @@ def classificar_iip(valor):
 
 @st.cache_data(ttl="15m")
 def carregar_dados():
-    # 1. Procura na pasta por arquivos .parquet ou .csv
     arquivos_pasta = os.listdir(DIRETORIO_SCRIPT)
     
+    # Procura por Parquet primeiro, depois por CSV
     arquivo_parquet = next((f for f in arquivos_pasta if f.endswith(".parquet")), None)
     arquivo_csv = next((f for f in arquivos_pasta if f.endswith(".csv")), None)
 
     df = None
 
-    # Tenta ler Parquet primeiro
     if arquivo_parquet:
         caminho_p = os.path.join(DIRETORIO_SCRIPT, arquivo_parquet)
         try:
@@ -157,7 +154,6 @@ def carregar_dados():
         except Exception:
             df = None
 
-    # Se não houver Parquet ou der erro, tenta ler CSV com múltiplos separadores
     if df is None and arquivo_csv:
         caminho_c = os.path.join(DIRETORIO_SCRIPT, arquivo_csv)
         for sep in [";", ","]:
@@ -172,11 +168,11 @@ def carregar_dados():
                 break
 
     if df is None or df.empty:
-        st.error(f"❌ Nenhum arquivo válido (.parquet ou .csv) foi encontrado na pasta: {DIRETORIO_SCRIPT}")
+        st.error(f"❌ Nenhum arquivo de dados (.parquet ou .csv) foi encontrado no repositório.")
         st.info(f"Arquivos presentes na pasta: {arquivos_pasta}")
         return pd.DataFrame()
 
-    # Mapeamento seguro de colunas sem perda de acentuação
+    # Mapeamento seguro de colunas
     mapa_colunas = {normalizar_chave(col): col for col in df.columns}
 
     def buscar_col(termos):
@@ -186,7 +182,7 @@ def carregar_dados():
                 return mapa_colunas[t_norm]
         return None
 
-    # Normalização dos nomes principais
+    # Normalização das colunas principais
     col_dt = buscar_col(["Data do evento", "Data", "dt_evento"])
     col_se = buscar_col(["Semana epidemiológica", "Semana Epidemiologica", "SE"])
     col_nurv = buscar_col(["Núcleo de Vigilância", "Nucleo de Vigilancia", "NURV"])
@@ -201,7 +197,7 @@ def carregar_dados():
     df["Atividade"] = df[col_ativ].fillna("Não Informado").astype(str) if col_ativ else "Não Informado"
     df["Agente"] = df[col_ag].fillna("Não Informado").astype(str) if col_ag else "Não Informado"
 
-    # Mapeamento e vetorização de colunas numéricas
+    # Mapeamento e conversão de colunas numéricas
     cols_num_alvo = [
         ("Imóveis Positivos", ["Imóveis Positivos", "Imoveis Positivos"]),
         ("Total Inspecionados", ["Total Inspecionados"]),
@@ -397,7 +393,7 @@ with col_ind_dir:
     fig_itr.update_layout(
         paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG,
         font=dict(color=HEX_TEXT, weight="bold"),
-        yaxis=dict(autorange="reversed")  # Garante ordem especificada
+        yaxis=dict(autorange="reversed")
     )
     st.plotly_chart(fig_itr, use_container_width=True)
 
@@ -472,7 +468,7 @@ with col_vg4:
     fig_dep_insp.update_layout(
         paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG,
         font=dict(color=HEX_TEXT, weight="bold"),
-        yaxis=dict(autorange="reversed")  # Mantém ordem requerida
+        yaxis=dict(autorange="reversed")
     )
     st.plotly_chart(fig_dep_insp, use_container_width=True)
 
@@ -506,7 +502,6 @@ if len(df) > 0:
             </div>
         """, unsafe_allow_html=True)
 
-# Demais gráficos por RA e Núcleo
 col_ra_a, col_ra_b = st.columns(2)
 with col_ra_a:
     df_ra_insp = df.groupby("Região Administrativa")["Total Inspecionados"].sum().reset_index().sort_values(by="Total Inspecionados", ascending=False)
@@ -825,10 +820,14 @@ with c_ap5:
 # ----------------------------------------------------
 st.markdown(
     f"""
-    <div class="footer-autoria">
+    <div style="text-align: center; color: {HEX_TEXT}; margin-top: 30px; padding: 10px; font-size: 12px; font-weight: bold;">
         <b>Elaborado por:</b><br>
         Yara Lima Cordeiro<br>
         Médica veterinária<br>
         Residente Multiprofissional em Vigilância em Saúde - Fiocruz Brasília<br>
         NUVAL - NB<br>
         Brasília - DF, novembro de 2026
+    </div>
+""",
+    unsafe_allow_html=True,
+)
