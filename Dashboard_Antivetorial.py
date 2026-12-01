@@ -1,4 +1,5 @@
 import datetime
+import io
 import os
 import unicodedata
 import numpy as np
@@ -109,10 +110,10 @@ st.markdown(
 )
 
 # ----------------------------------------------------
-# 2. CARREGAMENTO E OTIMIZAÇÃO DOS DADOS (CACHE)
+# 2. CARREGAMENTO E OTIMIZAÇÃO DOS DADOS (PARQUET)
 # ----------------------------------------------------
 DIRETORIO_SCRIPT = os.path.dirname(os.path.abspath(__file__))
-CAMINHO_CSV = os.path.join(DIRETORIO_SCRIPT, "Planilha_Tratada_Antivetorial.parquet")
+CAMINHO_PARQUET = os.path.join(DIRETORIO_SCRIPT, "Planilha_Tratada_Antivetorial.parquet")
 
 def normalizar_chave(texto):
     """Remove acentos apenas para busca de chaves internas mantendo o texto original intacto."""
@@ -138,33 +139,41 @@ def classificar_iip(valor):
     else:
         return '<span class="badge-risco">Risco</span>'
 
-@st.cache_data(ttl="15m", show_spinner="Carregando base de dados otimizada em Parquet...")
+@st.cache_data(ttl="15m")
 def carregar_dados():
-    if not os.path.exists(CAMINHO_CSV):
-        st.error(f"❌ Arquivo Parquet não encontrado: {CAMINHO_CSV}")
-        return pd.DataFrame()
-
-    try:
-        # Leitura ultra-rápida do arquivo Parquet
-        df = pd.read_parquet(CAMINHO_CSV)
-    except Exception as e:
-        st.error(f"❌ Erro ao ler o arquivo Parquet: {e}")
-        return pd.DataFrame()
+    # 1. Procura na pasta por arquivos .parquet ou .csv
+    arquivos_pasta = os.listdir(DIRETORIO_SCRIPT)
+    
+    arquivo_parquet = next((f for f in arquivos_pasta if f.endswith(".parquet")), None)
+    arquivo_csv = next((f for f in arquivos_pasta if f.endswith(".csv")), None)
 
     df = None
-    for enc in ["utf-8-sig", "latin1", "cp1252"]:
-        for sep in [";", ","]:
-            try:
-                df = pd.read_csv(CAMINHO_CSV, sep=sep, encoding=enc, low_memory=False)
-                if len(df.columns) > 1:
-                    break
-            except Exception:
-                continue
-        if df is not None and len(df.columns) > 1:
-            break
 
-    if df is None:
-        st.error("Não foi possível ler o arquivo CSV.")
+    # Tenta ler Parquet primeiro
+    if arquivo_parquet:
+        caminho_p = os.path.join(DIRETORIO_SCRIPT, arquivo_parquet)
+        try:
+            df = pd.read_parquet(caminho_p, engine="pyarrow")
+        except Exception:
+            df = None
+
+    # Se não houver Parquet ou der erro, tenta ler CSV com múltiplos separadores
+    if df is None and arquivo_csv:
+        caminho_c = os.path.join(DIRETORIO_SCRIPT, arquivo_csv)
+        for sep in [";", ","]:
+            for enc in ["utf-8-sig", "latin1", "cp1252"]:
+                try:
+                    df = pd.read_csv(caminho_c, sep=sep, encoding=enc, low_memory=False)
+                    if len(df.columns) > 1:
+                        break
+                except Exception:
+                    continue
+            if df is not None and len(df.columns) > 1:
+                break
+
+    if df is None or df.empty:
+        st.error(f"❌ Nenhum arquivo válido (.parquet ou .csv) foi encontrado na pasta: {DIRETORIO_SCRIPT}")
+        st.info(f"Arquivos presentes na pasta: {arquivos_pasta}")
         return pd.DataFrame()
 
     # Mapeamento seguro de colunas sem perda de acentuação
@@ -822,6 +831,11 @@ st.markdown(
         Médica veterinária<br>
         Residente Multiprofissional em Vigilância em Saúde - Fiocruz Brasília<br>
         NUVAL - NB<br>
+        Brasília - DF, novembro de 2026
+    </div>
+""",
+    unsafe_allow_html=True,
+)
         Brasília - DF, novembro de 2026
     </div>
 """,
