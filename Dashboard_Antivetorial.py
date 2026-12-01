@@ -832,12 +832,3 @@ st.markdown(
         Residente Multiprofissional em Vigilância em Saúde - Fiocruz Brasília<br>
         NUVAL - NB<br>
         Brasília - DF, novembro de 2026
-    </div>
-""",
-    unsafe_allow_html=True,
-)
-        Brasília - DF, novembro de 2026
-    </div>
-""",
-    unsafe_allow_html=True,
-)
