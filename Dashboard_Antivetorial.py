@@ -15,7 +15,7 @@ st.set_page_config(
     layout="wide",
 )
 
-# Paleta de Cores Especificada
+# Paleta de Cores
 HEX_PRIMARY = "#E84A27"    # Laranja
 HEX_SECONDARY = "#8C1D40"  # Vinho
 HEX_TEXT = "#2C3E50"       # Cinza Escuro
@@ -112,6 +112,10 @@ st.markdown(
 # 2. CARREGAMENTO E OTIMIZAÇÃO DOS DADOS
 # ----------------------------------------------------
 DIRETORIO_SCRIPT = os.path.dirname(os.path.abspath(__file__))
+NOME_BASE = "Planilha_Tratada_Antivetorial"
+
+CAMINHO_PARQUET = os.path.join(DIRETORIO_SCRIPT, f"{NOME_BASE}.parquet")
+CAMINHO_CSV = os.path.join(DIRETORIO_SCRIPT, f"{NOME_BASE}.csv")
 
 def normalizar_chave(texto):
     """Remove acentos apenas para busca de chaves internas mantendo o texto original intacto."""
@@ -139,26 +143,21 @@ def classificar_iip(valor):
 
 @st.cache_data(ttl="15m")
 def carregar_dados():
-    arquivos_pasta = os.listdir(DIRETORIO_SCRIPT)
-    
-    arquivo_parquet = next((f for f in arquivos_pasta if f.endswith(".parquet")), None)
-    arquivo_csv = next((f for f in arquivos_pasta if f.endswith(".csv")), None)
-
     df = None
 
-    if arquivo_parquet:
-        caminho_p = os.path.join(DIRETORIO_SCRIPT, arquivo_parquet)
+    # 1. Tenta carregar especificamente o arquivo .parquet
+    if os.path.exists(CAMINHO_PARQUET):
         try:
-            df = pd.read_parquet(caminho_p)
-        except Exception as e:
+            df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow")
+        except Exception:
             df = None
 
-    if (df is None or df.empty) and arquivo_csv:
-        caminho_c = os.path.join(DIRETORIO_SCRIPT, arquivo_csv)
+    # 2. Reserva: Tenta carregar o .csv se o parquet não existir ou falhar
+    if (df is None or df.empty) and os.path.exists(CAMINHO_CSV):
         for sep in [";", ","]:
             for enc in ["utf-8-sig", "latin1", "cp1252"]:
                 try:
-                    df = pd.read_csv(caminho_c, sep=sep, encoding=enc, low_memory=False)
+                    df = pd.read_csv(CAMINHO_CSV, sep=sep, encoding=enc, low_memory=False)
                     if len(df.columns) > 1:
                         break
                 except Exception:
@@ -167,11 +166,10 @@ def carregar_dados():
                 break
 
     if df is None or df.empty:
-        st.error(f"❌ Nenhum arquivo com dados (.parquet ou .csv) foi lido com sucesso.")
-        st.info(f"Arquivos na pasta: {arquivos_pasta}")
+        st.error(f"❌ Não foi possível carregar o arquivo '{NOME_BASE}' (.parquet ou .csv) em: {DIRETORIO_SCRIPT}")
         return pd.DataFrame()
 
-    # Mapeamento dinâmico e flexível de colunas
+    # Mapeamento dinâmico de colunas
     mapa_colunas = {normalizar_chave(col): col for col in df.columns}
 
     def buscar_col(termos):
@@ -179,13 +177,12 @@ def carregar_dados():
             t_norm = normalizar_chave(t)
             if t_norm in mapa_colunas:
                 return mapa_colunas[t_norm]
-            # Busca por substring caso o nome exacto divirja
             for k_norm, col_orig in mapa_colunas.items():
                 if t_norm in k_norm:
                     return col_orig
         return None
 
-    # Mapeamento das colunas textuais principais
+    # Normalização das colunas textuais principais
     col_dt = buscar_col(["Data do evento", "Data", "dt_evento"])
     col_se = buscar_col(["Semana epidemiologica", "Semana", "SE"])
     col_nurv = buscar_col(["Nucleo de Vigilancia", "Nucleo", "NURV"])
@@ -237,7 +234,6 @@ def carregar_dados():
     for nome_std, buscas in cols_num_alvo:
         c_orig = buscar_col(buscas)
         if c_orig:
-            # Converte com segurança para float substituindo vírgula por ponto
             df[nome_std] = pd.to_numeric(
                 df[c_orig].astype(str).str.replace(",", "."), errors="coerce"
             ).fillna(0.0)
@@ -273,20 +269,23 @@ with col_b3:
 
 st.markdown("---")
 
-# Filtros Temporais (Inicia por padrão no ano atual)
-ano_atual = datetime.datetime.now().year
-dt_ini_padrao = datetime.date(ano_atual, 1, 1)
-dt_fim_padrao = datetime.date(ano_atual, 12, 31)
+# Ajuste seguro das datas para abranger todo o dataset por padrão
+if "dt_evento" in df_raw.columns and df_raw["dt_evento"].notna().any():
+    dt_min = df_raw["dt_evento"].min().date()
+    dt_max = df_raw["dt_evento"].max().date()
+else:
+    dt_min = datetime.date(2020, 1, 1)
+    dt_max = datetime.date(2030, 12, 31)
 
 for k in ["f_dt_ini", "f_dt_fim", "f_se", "f_nurv", "f_ra", "f_ativ", "f_ag"]:
     if k not in st.session_state:
-        if k == "f_dt_ini": st.session_state[k] = dt_ini_padrao
-        elif k == "f_dt_fim": st.session_state[k] = dt_fim_padrao
+        if k == "f_dt_ini": st.session_state[k] = dt_min
+        elif k == "f_dt_fim": st.session_state[k] = dt_max
         else: st.session_state[k] = []
 
 def limpar_filtros():
-    st.session_state["f_dt_ini"] = dt_ini_padrao
-    st.session_state["f_dt_fim"] = dt_fim_padrao
+    st.session_state["f_dt_ini"] = dt_min
+    st.session_state["f_dt_fim"] = dt_max
     for k in ["f_se", "f_nurv", "f_ra", "f_ativ", "f_ag"]:
         st.session_state[k] = []
 
