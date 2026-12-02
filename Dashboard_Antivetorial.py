@@ -243,7 +243,12 @@ def carregar_dados():
     return df
 
 df_raw = carregar_dados()
-df = df_raw.copy()
+
+# Se o arquivo não carregou, para aqui (evita KeyError nas linhas seguintes)
+if df_raw.empty:
+    st.stop()
+
+df = df_raw  # sem .copy(): economiza memória (df_raw nunca é alterado depois)
 
 # ----------------------------------------------------
 # 3. TÍTULO, BOTÕES DE AÇÃO E FILTROS COMPACTOS
@@ -258,14 +263,9 @@ with col_b2:
         st.rerun()
 
 with col_b3:
-    csv_filtrado = df.to_csv(index=False, sep=";", encoding="utf-8-sig")
-    st.download_button(
-        label="📥 Exportar Dados (CSV)",
-        data=csv_filtrado,
-        file_name="Dados_Filtrados_Antivetorial.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
+    # O botão é preenchido depois dos filtros (evita gerar um CSV gigante
+    # com a base inteira antes mesmo da página abrir)
+    espaco_download = st.empty()
 
 st.markdown("---")
 
@@ -325,6 +325,15 @@ if st.session_state["f_ativ"]: mask &= df["Atividade"].isin(st.session_state["f_
 if st.session_state["f_ag"]: mask &= df["Agente"].isin(st.session_state["f_ag"])
 
 df = df[mask]
+
+csv_filtrado = df.to_csv(index=False, sep=";", encoding="utf-8-sig")
+espaco_download.download_button(
+    label="📥 Exportar Dados (CSV)",
+    data=csv_filtrado,
+    file_name="Dados_Filtrados_Antivetorial.csv",
+    mime="text/csv",
+    use_container_width=True,
+)
 
 st.markdown("---")
 
