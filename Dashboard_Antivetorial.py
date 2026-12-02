@@ -220,28 +220,101 @@ def _para_numerico(serie):
     return v
 
 
-@st.cache_data(ttl="6h", show_spinner="Carregando dados...")
-def carregar_dados():
-    df = None
-    txt = num = None
+def _texto(serie, padrao):
+    """Prepara coluna de texto mantendo o formato compacto (categoria) quando ele existir."""
+    if isinstance(serie.dtype, pd.CategoricalDtype):
+        if padrao is not None and serie.isna().any():
+            if padrao not in serie.cat.categories:
+                serie = serie.cat.add_categories([padrao])
+            serie = serie.fillna(padrao)
+        return serie
+    if padrao is not None:
+        serie = serie.fillna(padrao)
+    return serie.astype(str)
 
-    # 1. Tenta carregar o .parquet lendo APENAS as colunas necessárias
+
+def _montar_base(obter, n, txt, num):
+    """Monta a base enxuta (só as colunas usadas pelo painel), coluna por coluna."""
+    idx = pd.RangeIndex(n)
+    saida = {}
+
+    if txt["dt"]:
+        col = obter(txt["dt"])
+        if pd.api.types.is_datetime64_any_dtype(col):
+            saida["dt_evento"] = col
+        else:
+            saida["dt_evento"] = pd.to_datetime(col, errors="coerce", dayfirst=True)
+    else:
+        saida["dt_evento"] = pd.Series(pd.NaT, index=idx, dtype="datetime64[ns]")
+
+    if txt["se"]:
+        saida["Semana epidemiológica"] = _texto(obter(txt["se"]), None)
+    else:
+        saida["Semana epidemiológica"] = pd.Series("N/A", index=idx)
+
+    for nome_final, chave in [
+        ("Núcleo de Vigilância", "nurv"),
+        ("Região Administrativa", "ra"),
+        ("Atividade", "ativ"),
+        ("Agente", "ag"),
+    ]:
+        if txt[chave]:
+            saida[nome_final] = _texto(obter(txt[chave]), "Não Informado")
+        else:
+            saida[nome_final] = pd.Series("Não Informado", index=idx)
+
+    for nome_std, c_orig in num.items():
+        if c_orig:
+            saida[nome_std] = _para_numerico(obter(c_orig))
+        else:
+            saida[nome_std] = pd.Series(0, index=idx, dtype="int32")
+
+    return pd.DataFrame(saida)
+
+
+def _ler_parquet_enxuto(caminho):
+    """Lê o parquet só com as colunas necessárias e textos já em formato compacto."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    esquema = pq.read_schema(caminho)
+    txt, num, usar = _resolver_colunas(esquema.names)
+    textos = []
+    for chave, c in txt.items():
+        if chave == "dt" or not c:
+            continue
+        tipo = esquema.field(c).type
+        if pa.types.is_string(tipo) or pa.types.is_large_string(tipo):
+            textos.append(c)
+    tabela = pq.read_table(caminho, columns=usar or None, read_dictionary=textos or None)
+    base = _montar_base(lambda nome: tabela.column(nome).to_pandas(), tabela.num_rows, txt, num)
+    del tabela
+    return base
+
+
+# cache_resource guarda UM objeto na memória (sem copiar a cada interação do usuário)
+@st.cache_resource(ttl="6h", show_spinner="Carregando dados...")
+def carregar_dados():
+    # 1. .parquet — caminho de baixo consumo de memória
     if os.path.exists(CAMINHO_PARQUET):
         try:
-            import pyarrow.parquet as pq
-            nomes = pq.read_schema(CAMINHO_PARQUET).names
-            txt, num, usar = _resolver_colunas(nomes)
-            df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow", columns=usar or None)
+            base = _ler_parquet_enxuto(CAMINHO_PARQUET)
+            if not base.empty:
+                return base
         except Exception:
-            try:
-                df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow")
-                txt, num, _ = _resolver_colunas(list(df.columns))
-            except Exception:
-                df = None
+            pass
+        # 1b. Reserva: leitura simples apenas das colunas necessárias
+        try:
+            import pyarrow.parquet as pq
+            txt, num, usar = _resolver_colunas(pq.read_schema(CAMINHO_PARQUET).names)
+            df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow", columns=usar or None)
+            if not df.empty:
+                return _montar_base(lambda nome: df[nome], len(df), txt, num)
+        except Exception:
+            pass
 
     # 2. Reserva: .csv (também lendo só as colunas necessárias)
-    if (df is None or df.empty) and os.path.exists(CAMINHO_CSV):
-        carregado = False
+    if os.path.exists(CAMINHO_CSV):
         for sep in [";", ","]:
             for enc in ["utf-8-sig", "latin1", "cp1252"]:
                 try:
@@ -251,51 +324,13 @@ def carregar_dados():
                     txt, num, usar = _resolver_colunas(list(cab.columns))
                     df = pd.read_csv(CAMINHO_CSV, sep=sep, encoding=enc,
                                      usecols=usar or None, low_memory=False)
-                    carregado = True
-                    break
+                    if not df.empty:
+                        return _montar_base(lambda nome: df[nome], len(df), txt, num)
                 except Exception:
                     continue
-            if carregado:
-                break
 
-    if df is None or df.empty:
-        st.error(f"❌ Não foi possível carregar o arquivo '{NOME_BASE}' (.parquet ou .csv) em: {DIRETORIO_SCRIPT}")
-        return pd.DataFrame()
-
-    idx = df.index
-    saida = {}
-
-    # Data
-    if txt["dt"]:
-        col = df[txt["dt"]]
-        if pd.api.types.is_datetime64_any_dtype(col):
-            saida["dt_evento"] = col
-        else:
-            saida["dt_evento"] = pd.to_datetime(col, errors="coerce", dayfirst=True)
-    else:
-        saida["dt_evento"] = pd.Series(pd.NaT, index=idx, dtype="datetime64[ns]")
-
-    # Textos
-    saida["Semana epidemiológica"] = df[txt["se"]].astype(str) if txt["se"] else pd.Series("N/A", index=idx)
-    for nome_final, chave in [
-        ("Núcleo de Vigilância", "nurv"),
-        ("Região Administrativa", "ra"),
-        ("Atividade", "ativ"),
-        ("Agente", "ag"),
-    ]:
-        if txt[chave]:
-            saida[nome_final] = df[txt[chave]].fillna("Não Informado").astype(str)
-        else:
-            saida[nome_final] = pd.Series("Não Informado", index=idx)
-
-    # Números
-    for nome_std, c_orig in num.items():
-        if c_orig:
-            saida[nome_std] = _para_numerico(df[c_orig])
-        else:
-            saida[nome_std] = pd.Series(0, index=idx, dtype="int32")
-
-    return pd.DataFrame(saida)
+    st.error(f"❌ Não foi possível carregar o arquivo '{NOME_BASE}' (.parquet ou .csv) em: {DIRETORIO_SCRIPT}")
+    return pd.DataFrame()
 
 
 df_raw = carregar_dados()
@@ -316,6 +351,7 @@ col_b1, col_b2, col_b3 = st.columns([2, 1, 1])
 with col_b2:
     if st.button("🔄 Atualizar Dados", use_container_width=True):
         st.cache_data.clear()
+        st.cache_resource.clear()
         st.rerun()
 
 with col_b3:
@@ -381,6 +417,14 @@ if st.session_state["f_ativ"]: mask &= df["Atividade"].isin(st.session_state["f_
 if st.session_state["f_ag"]: mask &= df["Agente"].isin(st.session_state["f_ag"])
 
 df = df[mask]
+
+# Textos em formato compacto (categoria) viram texto comum só nas linhas filtradas,
+# para os gráficos/agrupamentos se comportarem exatamente como antes
+df = df.assign(**{
+    _c: df[_c].astype(str)
+    for _c in ["Semana epidemiológica", "Núcleo de Vigilância", "Região Administrativa", "Atividade", "Agente"]
+    if isinstance(df[_c].dtype, pd.CategoricalDtype)
+})
 
 def _gerar_csv():
     return df.to_csv(index=False, sep=";", encoding="utf-8-sig")
