@@ -220,6 +220,38 @@ def _para_numerico(serie):
     return v
 
 
+def _converter_data(col):
+    """Converte datas em texto. Interpreta cada data DISTINTA uma só vez (muito mais rápido)
+    e depois copia o resultado para todas as linhas."""
+    if pd.api.types.is_datetime64_any_dtype(col):
+        return col
+
+    def _parse(valores):
+        # 1) datas no padrão AAAA-MM-DD são lidas como ISO (sem trocar dia e mês)
+        try:
+            iso = pd.to_datetime(valores, errors="coerce", format="ISO8601")
+        except Exception:
+            iso = pd.Series(pd.NaT, index=valores.index, dtype="datetime64[ns]")
+        # 2) o restante (ex.: DD/MM/AAAA) é lido valor a valor, dia primeiro
+        try:
+            resto = pd.to_datetime(valores, errors="coerce", dayfirst=True, format="mixed")
+        except Exception:
+            resto = pd.to_datetime(valores, errors="coerce", dayfirst=True)
+        return iso.where(iso.notna(), resto)
+
+    if isinstance(col.dtype, pd.CategoricalDtype):
+        convertidas = pd.concat(
+            [pd.Series(_parse(pd.Series(col.cat.categories))), pd.Series([pd.NaT])],
+            ignore_index=True,
+        )
+        # código -1 (nulo) aponta para o último item, que é NaT
+        return convertidas.iloc[col.cat.codes.to_numpy()].reset_index(drop=True)
+
+    unicos = pd.Series(col.dropna().unique())
+    convertidas = pd.Series(_parse(unicos).values, index=unicos.values)
+    return col.map(convertidas)
+
+
 def _texto(serie, padrao):
     """Prepara coluna de texto mantendo o formato compacto (categoria) quando ele existir."""
     if isinstance(serie.dtype, pd.CategoricalDtype):
@@ -239,11 +271,7 @@ def _montar_base(obter, n, txt, num):
     saida = {}
 
     if txt["dt"]:
-        col = obter(txt["dt"])
-        if pd.api.types.is_datetime64_any_dtype(col):
-            saida["dt_evento"] = col
-        else:
-            saida["dt_evento"] = pd.to_datetime(col, errors="coerce", dayfirst=True)
+        saida["dt_evento"] = _converter_data(obter(txt["dt"]))
     else:
         saida["dt_evento"] = pd.Series(pd.NaT, index=idx, dtype="datetime64[ns]")
 
@@ -281,7 +309,7 @@ def _ler_parquet_enxuto(caminho):
     txt, num, usar = _resolver_colunas(esquema.names)
     textos = []
     for chave, c in txt.items():
-        if chave == "dt" or not c:
+        if not c:
             continue
         tipo = esquema.field(c).type
         if pa.types.is_string(tipo) or pa.types.is_large_string(tipo):
