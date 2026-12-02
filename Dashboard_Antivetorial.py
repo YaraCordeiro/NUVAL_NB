@@ -201,6 +201,25 @@ COLS_TXT_ALVO = {
 }
 
 
+class ArquivoInvalido(Exception):
+    """O arquivo de dados não tem o formato esperado."""
+
+
+def _validar_colunas(nomes, num):
+    achadas = len({c for c in num.values() if c})  # colunas DISTINTAS encontradas
+    if achadas < 5:
+        amostra = " | ".join(str(n) for n in list(nomes)[:6])
+        if len(amostra) > 300:
+            amostra = amostra[:300] + "…"
+        raise ArquivoInvalido(
+            f"O arquivo de dados não tem as colunas esperadas. Foram encontradas {len(nomes)} coluna(s) "
+            f"no total e só {achadas} das {len(num)} colunas numéricas do painel. "
+            f"Colunas do arquivo: {amostra}. "
+            "O parquet provavelmente foi gerado com o separador errado (a planilha inteira virou uma "
+            "coluna só). Gere o arquivo de novo com o script preparar_parquet.py."
+        )
+
+
 def _resolver_colunas(nomes):
     """Descobre, a partir dos nomes do arquivo, quais colunas originais serão usadas."""
     mapa_colunas = {normalizar_chave(col): col for col in nomes}
@@ -322,6 +341,7 @@ def _ler_parquet_enxuto(caminho):
 
     esquema = pq.read_schema(caminho)
     txt, num, usar = _resolver_colunas(esquema.names)
+    _validar_colunas(esquema.names, num)
     _log(f"parquet: {len(esquema.names)} colunas no arquivo, {len(usar)} serão lidas")
     textos = []
     for chave, c in txt.items():
@@ -348,16 +368,21 @@ def carregar_dados():
             base = _ler_parquet_enxuto(CAMINHO_PARQUET)
             if not base.empty:
                 return base
+        except ArquivoInvalido:
+            raise
         except Exception:
             _log("ERRO na leitura enxuta (usando reserva):\n" + traceback.format_exc())
         # 1b. Reserva: leitura simples apenas das colunas necessárias
         try:
             import pyarrow.parquet as pq
             txt, num, usar = _resolver_colunas(pq.read_schema(CAMINHO_PARQUET).names)
+            _validar_colunas(pq.read_schema(CAMINHO_PARQUET).names, num)
             df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow", columns=usar or None)
             if not df.empty:
                 _log(f"leitura reserva: {len(df):,} linhas")
                 return _montar_base(lambda nome: df[nome], len(df), txt, num)
+        except ArquivoInvalido:
+            raise
         except Exception:
             _log("ERRO na leitura reserva:\n" + traceback.format_exc())
 
@@ -370,19 +395,28 @@ def carregar_dados():
                     if len(cab.columns) <= 1:
                         continue
                     txt, num, usar = _resolver_colunas(list(cab.columns))
+                    _validar_colunas(list(cab.columns), num)
                     df = pd.read_csv(CAMINHO_CSV, sep=sep, encoding=enc,
                                      usecols=usar or None, low_memory=False)
                     if not df.empty:
                         return _montar_base(lambda nome: df[nome], len(df), txt, num)
+                except ArquivoInvalido:
+                    raise
                 except Exception:
                     continue
 
-    st.error(f"❌ Não foi possível carregar o arquivo '{NOME_BASE}' (.parquet ou .csv) em: {DIRETORIO_SCRIPT}")
-    return pd.DataFrame()
+    raise FileNotFoundError(
+        f"Não foi possível carregar o arquivo '{NOME_BASE}' (.parquet ou .csv) em: {DIRETORIO_SCRIPT}"
+    )
 
 
 _log("chamando carregar_dados()")
-df_raw = carregar_dados()
+try:
+    df_raw = carregar_dados()
+except Exception as _erro:
+    _log(f"FALHA ao carregar dados: {_erro}")
+    st.error(f"❌ {_erro}")
+    st.stop()
 _log(f"dados prontos: {len(df_raw):,} linhas")
 
 # Se o arquivo não carregou, para aqui (evita KeyError nas linhas seguintes)
