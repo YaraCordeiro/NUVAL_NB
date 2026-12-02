@@ -1,5 +1,5 @@
 streamlit
 pandas
-plotly
 numpy
 pyarrow
+plotly>=6.0
