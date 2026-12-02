@@ -141,36 +141,54 @@ def classificar_iip(valor):
     else:
         return '<span class="badge-risco">Risco</span>'
 
-@st.cache_data(ttl="15m")
-def carregar_dados():
-    df = None
+# Colunas numéricas: nome padrão -> possíveis nomes na planilha
+COLS_NUM_ALVO = [
+    ("Imóveis Positivos", ["Imoveis Positivos"]),
+    ("Total Inspecionados", ["Total Inspecionados"]),
+    ("Total Dep. Pos. Ae aeg.", ["Total Dep. Pos. Ae aeg", "Total Dep Pos Ae aeg"]),
+    ("% Pend. Agente", ["% Pend. Agente", "Pend. Agente %"]),
+    ("Dep. A1 Pos. Ae aeg.", ["Dep. A1 Pos. Ae aeg"]),
+    ("Dep. A2 Pos. Ae aeg.", ["Dep. A2 Pos. Ae aeg"]),
+    ("Dep. B Pos. Ae aeg.", ["Dep. B Pos. Ae aeg"]),
+    ("Dep. C Pos. Ae aeg.", ["Dep. C Pos. Ae aeg"]),
+    ("Dep. D1 Pos. Ae aeg.", ["Dep. D1 Pos. Ae aeg"]),
+    ("Dep. D2 Pos. Ae aeg.", ["Dep. D2 Pos. Ae aeg"]),
+    ("Dep. E Pos. Ae aeg.", ["Dep. E Pos. Ae aeg"]),
+    ("Imov. Fech.", ["Imov. Fech", "Imoveis Fechados"]),
+    ("Imov. Recus.", ["Imov. Recus", "Imoveis Recusados"]),
+    ("Imov. Recup.", ["Imov. Recup", "Imoveis Recuperados"]),
+    ("Dep. A1 Insp.", ["Dep. A1 Insp"]),
+    ("Dep. A2 Insp.", ["Dep. A2 Insp"]),
+    ("Dep. B Insp.", ["Dep. B Insp"]),
+    ("Dep. C Insp.", ["Dep. C Insp"]),
+    ("Dep. D1 Insp.", ["Dep. D1 Insp"]),
+    ("Dep. D2 Insp.", ["Dep. D2 Insp"]),
+    ("Dep. E Insp.", ["Dep. E Insp"]),
+    ("Dep. Pos. outros culicídeos", ["Dep. Pos. outros culicideos"]),
+    ("Pend. Agente", ["Pend. Agente"]),
+    ("Total Imóveis", ["Total Imoveis"]),
+    ("Imov. Pos. outros culicídeos", ["Imov. Pos. outros culicideos"]),
+    ("Imov. Trat.", ["Imov. Trat"]),
+    ("Dep. Trat.", ["Dep. Trat"]),
+    ("Dep. Eliminados", ["Dep. Eliminados"]),
+    ("Total Imov. PE Trat.", ["Total Imov. PE Trat"]),
+    ("Imov. PE", ["Imov. PE"]),
+]
 
-    # 1. Tenta carregar especificamente o arquivo .parquet
-    if os.path.exists(CAMINHO_PARQUET):
-        try:
-            df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow")
-        except Exception:
-            df = None
+# Colunas de texto: chave interna -> possíveis nomes na planilha
+COLS_TXT_ALVO = {
+    "dt": ["Data do evento", "Data", "dt_evento"],
+    "se": ["Semana epidemiologica", "Semana", "SE"],
+    "nurv": ["Nucleo de Vigilancia", "Nucleo", "NURV"],
+    "ra": ["Regiao Administrativa", "Regiao", "RA"],
+    "ativ": ["Atividade"],
+    "ag": ["Agente"],
+}
 
-    # 2. Reserva: Tenta carregar o .csv se o parquet não existir ou falhar
-    if (df is None or df.empty) and os.path.exists(CAMINHO_CSV):
-        for sep in [";", ","]:
-            for enc in ["utf-8-sig", "latin1", "cp1252"]:
-                try:
-                    df = pd.read_csv(CAMINHO_CSV, sep=sep, encoding=enc, low_memory=False)
-                    if len(df.columns) > 1:
-                        break
-                except Exception:
-                    continue
-            if df is not None and len(df.columns) > 1:
-                break
 
-    if df is None or df.empty:
-        st.error(f"❌ Não foi possível carregar o arquivo '{NOME_BASE}' (.parquet ou .csv) em: {DIRETORIO_SCRIPT}")
-        return pd.DataFrame()
-
-    # Mapeamento dinâmico de colunas
-    mapa_colunas = {normalizar_chave(col): col for col in df.columns}
+def _resolver_colunas(nomes):
+    """Descobre, a partir dos nomes do arquivo, quais colunas originais serão usadas."""
+    mapa_colunas = {normalizar_chave(col): col for col in nomes}
 
     def buscar_col(termos):
         for t in termos:
@@ -182,65 +200,103 @@ def carregar_dados():
                     return col_orig
         return None
 
-    # Normalização das colunas textuais principais
-    col_dt = buscar_col(["Data do evento", "Data", "dt_evento"])
-    col_se = buscar_col(["Semana epidemiologica", "Semana", "SE"])
-    col_nurv = buscar_col(["Nucleo de Vigilancia", "Nucleo", "NURV"])
-    col_ra = buscar_col(["Regiao Administrativa", "Regiao", "RA"])
-    col_ativ = buscar_col(["Atividade"])
-    col_ag = buscar_col(["Agente"])
+    txt = {k: buscar_col(v) for k, v in COLS_TXT_ALVO.items()}
+    num = {nome_std: buscar_col(buscas) for nome_std, buscas in COLS_NUM_ALVO}
+    usar = sorted({c for c in [*txt.values(), *num.values()] if c is not None}, key=str)
+    return txt, num, usar
 
-    df["dt_evento"] = pd.to_datetime(df[col_dt], errors="coerce", dayfirst=True) if col_dt else pd.NaT
-    df["Semana epidemiológica"] = df[col_se].astype(str) if col_se else "N/A"
-    df["Núcleo de Vigilância"] = df[col_nurv].fillna("Não Informado").astype(str) if col_nurv else "Não Informado"
-    df["Região Administrativa"] = df[col_ra].fillna("Não Informado").astype(str) if col_ra else "Não Informado"
-    df["Atividade"] = df[col_ativ].fillna("Não Informado").astype(str) if col_ativ else "Não Informado"
-    df["Agente"] = df[col_ag].fillna("Não Informado").astype(str) if col_ag else "Não Informado"
 
-    # Mapeamento e vetorização das colunas numéricas
-    cols_num_alvo = [
-        ("Imóveis Positivos", ["Imoveis Positivos"]),
-        ("Total Inspecionados", ["Total Inspecionados"]),
-        ("Total Dep. Pos. Ae aeg.", ["Total Dep. Pos. Ae aeg", "Total Dep Pos Ae aeg"]),
-        ("% Pend. Agente", ["% Pend. Agente", "Pend. Agente %"]),
-        ("Dep. A1 Pos. Ae aeg.", ["Dep. A1 Pos. Ae aeg"]),
-        ("Dep. A2 Pos. Ae aeg.", ["Dep. A2 Pos. Ae aeg"]),
-        ("Dep. B Pos. Ae aeg.", ["Dep. B Pos. Ae aeg"]),
-        ("Dep. C Pos. Ae aeg.", ["Dep. C Pos. Ae aeg"]),
-        ("Dep. D1 Pos. Ae aeg.", ["Dep. D1 Pos. Ae aeg"]),
-        ("Dep. D2 Pos. Ae aeg.", ["Dep. D2 Pos. Ae aeg"]),
-        ("Dep. E Pos. Ae aeg.", ["Dep. E Pos. Ae aeg"]),
-        ("Imov. Fech.", ["Imov. Fech", "Imoveis Fechados"]),
-        ("Imov. Recus.", ["Imov. Recus", "Imoveis Recusados"]),
-        ("Imov. Recup.", ["Imov. Recup", "Imoveis Recuperados"]),
-        ("Dep. A1 Insp.", ["Dep. A1 Insp"]),
-        ("Dep. A2 Insp.", ["Dep. A2 Insp"]),
-        ("Dep. B Insp.", ["Dep. B Insp"]),
-        ("Dep. C Insp.", ["Dep. C Insp"]),
-        ("Dep. D1 Insp.", ["Dep. D1 Insp"]),
-        ("Dep. D2 Insp.", ["Dep. D2 Insp"]),
-        ("Dep. E Insp.", ["Dep. E Insp"]),
-        ("Dep. Pos. outros culicídeos", ["Dep. Pos. outros culicideos"]),
-        ("Pend. Agente", ["Pend. Agente"]),
-        ("Total Imóveis", ["Total Imoveis"]),
-        ("Imov. Pos. outros culicídeos", ["Imov. Pos. outros culicideos"]),
-        ("Imov. Trat.", ["Imov. Trat"]),
-        ("Dep. Trat.", ["Dep. Trat"]),
-        ("Dep. Eliminados", ["Dep. Eliminados"]),
-        ("Total Imov. PE Trat.", ["Total Imov. PE Trat"]),
-        ("Imov. PE", ["Imov. PE"])
-    ]
+def _para_numerico(serie):
+    """Converte para número; só passa por texto quando a coluna realmente é texto."""
+    if pd.api.types.is_numeric_dtype(serie):
+        v = pd.to_numeric(serie, errors="coerce")
+    else:
+        v = pd.to_numeric(serie.astype(str).str.replace(",", ".", regex=False), errors="coerce")
+    v = v.fillna(0.0)
+    # Se todos os valores são inteiros, guarda como int32 (metade da memória, soma exata)
+    arr = v.to_numpy()
+    if len(arr) and np.isfinite(arr).all() and np.abs(arr).max() < 2**31 and np.all(arr == np.floor(arr)):
+        return v.astype("int32")
+    return v
 
-    for nome_std, buscas in cols_num_alvo:
-        c_orig = buscar_col(buscas)
-        if c_orig:
-            df[nome_std] = pd.to_numeric(
-                df[c_orig].astype(str).str.replace(",", "."), errors="coerce"
-            ).fillna(0.0)
+
+@st.cache_data(ttl="6h", show_spinner="Carregando dados...")
+def carregar_dados():
+    df = None
+    txt = num = None
+
+    # 1. Tenta carregar o .parquet lendo APENAS as colunas necessárias
+    if os.path.exists(CAMINHO_PARQUET):
+        try:
+            import pyarrow.parquet as pq
+            nomes = pq.read_schema(CAMINHO_PARQUET).names
+            txt, num, usar = _resolver_colunas(nomes)
+            df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow", columns=usar or None)
+        except Exception:
+            try:
+                df = pd.read_parquet(CAMINHO_PARQUET, engine="pyarrow")
+                txt, num, _ = _resolver_colunas(list(df.columns))
+            except Exception:
+                df = None
+
+    # 2. Reserva: .csv (também lendo só as colunas necessárias)
+    if (df is None or df.empty) and os.path.exists(CAMINHO_CSV):
+        carregado = False
+        for sep in [";", ","]:
+            for enc in ["utf-8-sig", "latin1", "cp1252"]:
+                try:
+                    cab = pd.read_csv(CAMINHO_CSV, sep=sep, encoding=enc, nrows=0)
+                    if len(cab.columns) <= 1:
+                        continue
+                    txt, num, usar = _resolver_colunas(list(cab.columns))
+                    df = pd.read_csv(CAMINHO_CSV, sep=sep, encoding=enc,
+                                     usecols=usar or None, low_memory=False)
+                    carregado = True
+                    break
+                except Exception:
+                    continue
+            if carregado:
+                break
+
+    if df is None or df.empty:
+        st.error(f"❌ Não foi possível carregar o arquivo '{NOME_BASE}' (.parquet ou .csv) em: {DIRETORIO_SCRIPT}")
+        return pd.DataFrame()
+
+    idx = df.index
+    saida = {}
+
+    # Data
+    if txt["dt"]:
+        col = df[txt["dt"]]
+        if pd.api.types.is_datetime64_any_dtype(col):
+            saida["dt_evento"] = col
         else:
-            df[nome_std] = 0.0
+            saida["dt_evento"] = pd.to_datetime(col, errors="coerce", dayfirst=True)
+    else:
+        saida["dt_evento"] = pd.Series(pd.NaT, index=idx, dtype="datetime64[ns]")
 
-    return df
+    # Textos
+    saida["Semana epidemiológica"] = df[txt["se"]].astype(str) if txt["se"] else pd.Series("N/A", index=idx)
+    for nome_final, chave in [
+        ("Núcleo de Vigilância", "nurv"),
+        ("Região Administrativa", "ra"),
+        ("Atividade", "ativ"),
+        ("Agente", "ag"),
+    ]:
+        if txt[chave]:
+            saida[nome_final] = df[txt[chave]].fillna("Não Informado").astype(str)
+        else:
+            saida[nome_final] = pd.Series("Não Informado", index=idx)
+
+    # Números
+    for nome_std, c_orig in num.items():
+        if c_orig:
+            saida[nome_std] = _para_numerico(df[c_orig])
+        else:
+            saida[nome_std] = pd.Series(0, index=idx, dtype="int32")
+
+    return pd.DataFrame(saida)
+
 
 df_raw = carregar_dados()
 
@@ -317,7 +373,7 @@ with st.expander("🔍 FILTROS DE PESQUISA", expanded=True):
 # Aplicação Otimizada dos Filtros
 mask = pd.Series(True, index=df.index)
 if df["dt_evento"].notna().any():
-    mask &= (df["dt_evento"].dt.date >= dt_ini) & (df["dt_evento"].dt.date <= dt_fim)
+    mask &= (df["dt_evento"] >= pd.Timestamp(dt_ini)) & (df["dt_evento"] < pd.Timestamp(dt_fim) + pd.Timedelta(days=1))
 if st.session_state["f_se"]: mask &= df["Semana epidemiológica"].isin(st.session_state["f_se"])
 if st.session_state["f_nurv"]: mask &= df["Núcleo de Vigilância"].isin(st.session_state["f_nurv"])
 if st.session_state["f_ra"]: mask &= df["Região Administrativa"].isin(st.session_state["f_ra"])
@@ -326,14 +382,26 @@ if st.session_state["f_ag"]: mask &= df["Agente"].isin(st.session_state["f_ag"])
 
 df = df[mask]
 
-csv_filtrado = df.to_csv(index=False, sep=";", encoding="utf-8-sig")
-espaco_download.download_button(
-    label="📥 Exportar Dados (CSV)",
-    data=csv_filtrado,
-    file_name="Dados_Filtrados_Antivetorial.csv",
-    mime="text/csv",
-    use_container_width=True,
-)
+def _gerar_csv():
+    return df.to_csv(index=False, sep=";", encoding="utf-8-sig")
+
+try:
+    # Versões novas do Streamlit só geram o CSV quando o usuário clica
+    espaco_download.download_button(
+        label="📥 Exportar Dados (CSV)",
+        data=_gerar_csv,
+        file_name="Dados_Filtrados_Antivetorial.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+except Exception:
+    espaco_download.download_button(
+        label="📥 Exportar Dados (CSV)",
+        data=_gerar_csv(),
+        file_name="Dados_Filtrados_Antivetorial.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
 
 st.markdown("---")
 
