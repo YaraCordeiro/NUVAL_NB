@@ -153,6 +153,19 @@ def _log(msg):
     print(f"[painel] {time.time() - _T0:7.1f}s | RAM pico {ram} | {msg}", flush=True)
 
 
+def chave_se(texto):
+    """Chave de ordenação cronológica para 'SE n/AAAA': primeiro o ano, depois a semana."""
+    m = re.match(r"\s*SE\s*(-?\d+)\s*/\s*(\d{4})", str(texto))
+    return int(m.group(2)) * 100 + int(m.group(1)) if m else 10**9
+
+
+def formatar_ou_traco(valor, casas=0):
+    """Número no padrão brasileiro, ou '—' quando não há dados (em vez de mostrar 0)."""
+    if pd.isna(valor) or np.isinf(valor):
+        return "—"
+    return formatar_numero_br(valor, casas=casas)
+
+
 def formatar_numero_br(valor, casas=0, eh_porcentagem=False):
     if pd.isna(valor) or np.isinf(valor):
         return "0%" if eh_porcentagem else "0"
@@ -212,7 +225,6 @@ COLUNAS_VAZIO_IGNORADO = {COL_MEDIA_VISITA, "% Pend. Agente", "Pend. Agente"}
 # Colunas de texto: chave interna -> possíveis nomes na planilha
 COLS_TXT_ALVO = {
     "dt": ["Data do evento", "Data", "dt_evento"],
-    "se": ["Semana epidemiologica", "Semana", "SE"],
     "nurv": ["Nucleo de Vigilancia", "Nucleo", "NURV"],
     "ra": ["Regiao Administrativa", "Regiao", "RA"],
     "ativ": ["Atividade"],
@@ -265,7 +277,10 @@ def _para_numerico(serie, manter_vazio=False):
     if pd.api.types.is_numeric_dtype(serie):
         v = pd.to_numeric(serie, errors="coerce")
     else:
-        v = pd.to_numeric(serie.astype(str).str.replace(",", ".", regex=False), errors="coerce")
+        v = pd.to_numeric(
+            serie.astype(str).str.replace("%", "", regex=False).str.replace(",", ".", regex=False).str.strip(),
+            errors="coerce",
+        )
     if manter_vazio:
         return v.astype("float64")
     v = v.fillna(0.0)
@@ -283,6 +298,10 @@ def _converter_data(col):
         return col
 
     def _parse(valores):
+        # ano com 2 dígitos significativos (26, 0026) vira 20AA; datas AAAA-MM-DD não são afetadas
+        valores = valores.astype("string").str.replace(
+            r"^(\s*\d{1,2}[-/.]\d{1,2}[-/.])0*(\d{1,2})(?!\d)", r"\g<1>20\g<2>", regex=True
+        )
         # 1) datas no padrão AAAA-MM-DD são lidas como ISO (sem trocar dia e mês)
         try:
             iso = pd.to_datetime(valores, errors="coerce", format="ISO8601")
@@ -321,6 +340,35 @@ def _texto(serie, padrao):
     return serie.astype(str)
 
 
+ANO_VALIDO_MIN = 2015
+ANO_VALIDO_MAX = datetime.date.today().year + 1
+
+
+def _inicio_se1(ano):
+    """SE 1 = semana (domingo a sábado) com a maior parte dos dias em janeiro: domingo em ou antes de 4/jan."""
+    j4 = pd.Timestamp(year=int(ano), month=1, day=4)
+    return j4 - pd.Timedelta(days=(j4.weekday() + 1) % 7)
+
+
+def _semana_epidemiologica(datas):
+    """'SE n/AAAA' pelo calendário oficial, a partir da data do evento. 'N/A' se não houver data válida."""
+    datas = datas.where(datas.dt.year.between(ANO_VALIDO_MIN, ANO_VALIDO_MAX))
+    saida = pd.Series("N/A", index=datas.index, dtype="object")
+    valido = datas.notna().to_numpy()
+    if not valido.any():
+        return saida
+    dias = datas[valido].values.astype("datetime64[D]")
+    domingo = dias - ((dias.astype("int64") + 4) % 7).astype("timedelta64[D]")
+    # a semana pertence ao ano em que cai a quarta-feira (dia do meio)
+    ano_epi = pd.DatetimeIndex(domingo + np.timedelta64(3, "D")).year.to_numpy()
+    inicios = {int(a): _inicio_se1(a) for a in np.unique(ano_epi)}
+    inicio = pd.DatetimeIndex(pd.Series(ano_epi).map(inicios))
+    semana = (pd.DatetimeIndex(domingo) - inicio).days // 7 + 1
+    saida[valido] = ("SE " + pd.Series(semana).astype(int).astype(str).to_numpy()
+                     + "/" + pd.Series(ano_epi).astype(int).astype(str).to_numpy())
+    return saida
+
+
 def _montar_base(obter, n, txt, num):
     """Monta a base enxuta (só as colunas usadas pelo painel), coluna por coluna."""
     idx = pd.RangeIndex(n)
@@ -331,10 +379,9 @@ def _montar_base(obter, n, txt, num):
     else:
         saida["dt_evento"] = pd.Series(pd.NaT, index=idx, dtype="datetime64[ns]")
 
-    if txt["se"]:
-        saida["Semana epidemiológica"] = _texto(obter(txt["se"]), None)
-    else:
-        saida["Semana epidemiológica"] = pd.Series("N/A", index=idx)
+    # Semana epidemiológica SEMPRE derivada da data do evento: nunca diverge do filtro de datas,
+    # mesmo que a coluna do arquivo tenha semanas erradas (ex.: SE -103992/2020)
+    saida["Semana epidemiológica"] = _semana_epidemiologica(saida["dt_evento"])
 
     for nome_final, chave in [
         ("Núcleo de Vigilância", "nurv"),
@@ -384,8 +431,24 @@ def _ler_parquet_enxuto(caminho):
 
 
 # cache_resource guarda UM objeto na memória (sem copiar a cada interação do usuário)
+def _diagnosticar(base):
+    """Resumo no log do servidor (Manage app): mostra se as colunas-chave chegaram preenchidas."""
+    _log(f"base: {len(base):,} linhas | datas válidas: {int(base['dt_evento'].notna().sum()):,} | "
+         f"semanas distintas: {base['Semana epidemiológica'].nunique()}")
+    for nome in ["Total Imóveis", COL_MEDIA_VISITA, "Pend. Agente", "% Pend. Agente"]:
+        col = base[nome]
+        _log(f"coluna '{nome}': {int(col.notna().sum()):,} de {len(col):,} preenchidas | "
+             f"soma {col.sum():,.1f} | média {col.mean():.2f}")
+
+
 @st.cache_resource(ttl="6h", show_spinner="Carregando dados...")
 def carregar_dados():
+    base = _carregar_base()
+    _diagnosticar(base)
+    return base
+
+
+def _carregar_base():
     # 1. .parquet — caminho de baixo consumo de memória
     if os.path.exists(CAMINHO_PARQUET):
         _log("carregar_dados: iniciando leitura do parquet")
@@ -455,11 +518,13 @@ df = df_raw  # sem .copy(): economiza memória (df_raw nunca é alterado depois)
 # ----------------------------------------------------
 st.title("Painel Antivetorial")
 
-if df_raw[COL_MEDIA_VISITA].notna().sum() == 0:
-    st.warning(
-        f"A coluna '{COL_MEDIA_VISITA}' não foi encontrada (ou está toda vazia) no arquivo de dados. "
-        "Gere o parquet de novo com o preparar_parquet.py e suba no GitHub."
-    )
+for _col in [COL_MEDIA_VISITA, "% Pend. Agente", "Pend. Agente"]:
+    if df_raw[_col].notna().sum() == 0:
+        st.warning(
+            f"A coluna '{_col}' não foi encontrada ou está toda vazia no arquivo de dados; "
+            "os cartões que dependem dela aparecem como —. Confira a planilha e gere o parquet de novo "
+            "com o preparar_parquet.py."
+        )
 
 col_b1, col_b2, col_b3 = st.columns([2, 1, 1])
 
@@ -501,7 +566,7 @@ with st.expander("🔍 FILTROS DE PESQUISA", expanded=True):
     with c2:
         dt_fim = st.date_input("Até (Data do Evento)", value=st.session_state["f_dt_fim"], format="DD/MM/YYYY")
     with c3:
-        opts = sorted([x for x in df_raw["Semana epidemiológica"].dropna().unique() if x != "N/A"])
+        opts = sorted([x for x in df_raw["Semana epidemiológica"].dropna().unique() if x != "N/A"], key=chave_se)
         sel_se = st.multiselect("Semana epidemiológica", opts, key="f_se")
     with c4:
         opts = sorted([x for x in df_raw["Núcleo de Vigilância"].dropna().unique() if x != "Não Informado"])
@@ -596,13 +661,12 @@ with col_ind_esq:
     """, unsafe_allow_html=True)
 
     # média simples da coluna "Média de Imóveis Visitados / Dia" (células vazias ficam de fora)
-    media_visita_agente = df[COL_MEDIA_VISITA].mean() if len(df) > 0 else 0.0
-    if pd.isna(media_visita_agente): media_visita_agente = 0.0
+    media_visita_agente = df[COL_MEDIA_VISITA].mean() if len(df) > 0 else np.nan
 
     st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">Média de visita por agente</div>
-            <div class="metric-number">{formatar_numero_br(media_visita_agente, casas=2, eh_porcentagem=False)}</div>
+            <div class="metric-number">{formatar_ou_traco(media_visita_agente, casas=2)}</div>
         </div>
     """, unsafe_allow_html=True)
 
@@ -649,13 +713,11 @@ _log("seção: ACESSO E PENDÊNCIAS")
 if len(df) > 0:
     agentes_val = df[df["Agente"] != "Não Informado"]
     tot_pend_ag = agentes_val.groupby("Agente")["Pend. Agente"].sum(min_count=1).mean()
-    if pd.isna(tot_pend_ag): tot_pend_ag = 0.0
     
     pct_pend_ag = agentes_val.groupby("Agente")["% Pend. Agente"].mean().mean()
-    if pd.isna(pct_pend_ag): pct_pend_ag = 0.0
 else:
-    tot_pend_ag = 0.0
-    pct_pend_ag = 0.0
+    tot_pend_ag = np.nan
+    pct_pend_ag = np.nan
 
 c_ap1, c_ap2, c_ap3, c_ap4, c_ap5 = st.columns(5)
 
@@ -684,14 +746,14 @@ with c_ap4:
     st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">Imóveis pendentes</div>
-            <div class="metric-number">{formatar_numero_br(tot_pend_ag, casas=1)}</div>
+            <div class="metric-number">{formatar_ou_traco(tot_pend_ag, casas=1)}</div>
         </div>
     """, unsafe_allow_html=True)
 with c_ap5:
     st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">Pendência de visitas (%)</div>
-            <div class="metric-number">{formatar_numero_br(pct_pend_ag, casas=2, eh_porcentagem=False)}</div>
+            <div class="metric-number">{formatar_ou_traco(pct_pend_ag, casas=2)}</div>
         </div>
     """, unsafe_allow_html=True)
 
@@ -707,6 +769,7 @@ col_vg1, col_vg2 = st.columns(2)
 
 with col_vg1:
     df_se_insp = df.groupby("Semana epidemiológica")["Total Inspecionados"].sum().reset_index()
+    df_se_insp = df_se_insp.sort_values(by="Semana epidemiológica", key=lambda s: s.map(chave_se))
     fig_se1 = px.bar(
         df_se_insp, x="Semana epidemiológica", y="Total Inspecionados",
         title="Imóveis inspecionados por semana epidemiológica", color_discrete_sequence=[HEX_PRIMARY]
@@ -716,6 +779,7 @@ with col_vg1:
 
 with col_vg2:
     df_se_iip = df.groupby("Semana epidemiológica").agg({"Imóveis Positivos": "sum", "Total Inspecionados": "sum"}).reset_index()
+    df_se_iip = df_se_iip.sort_values(by="Semana epidemiológica", key=lambda s: s.map(chave_se))
     df_se_iip["IIP"] = np.where(df_se_iip["Total Inspecionados"] > 0, (df_se_iip["Imóveis Positivos"] / df_se_iip["Total Inspecionados"]) * 100, 0.0)
     
     fig_se2 = px.bar(
