@@ -1,5 +1,6 @@
 import datetime
 import os
+import re
 import time
 import traceback
 import unicodedata
@@ -123,8 +124,21 @@ def normalizar_chave(texto):
     """Remove acentos apenas para busca de chaves internas mantendo o texto original intacto."""
     if not isinstance(texto, str):
         return ""
+    texto = corrigir_mojibake(texto)
     nfkd = unicodedata.normalize('NFKD', texto)
     return "".join([c for c in nfkd if not unicodedata.combining(c)]).lower().replace('\ufeff', '').strip()
+
+def corrigir_mojibake(texto):
+    """Conserta acentos quebrados nos cabeçalhos: 'MÃ©dia' -> 'Média', 'culicÃ­deos' -> 'culicídeos'."""
+    if not isinstance(texto, str) or not re.search("[ÃÂ]", texto):
+        return texto
+    for codificacao in ("latin1", "cp1252"):
+        try:
+            return texto.encode(codificacao).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+    return texto
+
 
 _T0 = time.time()
 
@@ -188,7 +202,12 @@ COLS_NUM_ALVO = [
     ("Dep. Eliminados", ["Dep. Eliminados"]),
     ("Total Imov. PE Trat.", ["Total Imov. PE Trat"]),
     ("Imov. PE", ["Imov. PE"]),
+    ("Média de Imóveis Visitados / Dia", ["Media de Imoveis Visitados / Dia", "Media de Imoveis Visitados", "Media de visita por agente"]),
 ]
+
+COL_MEDIA_VISITA = "Média de Imóveis Visitados / Dia"
+# Colunas em que célula vazia significa "sem informação" (e não 0): ficam de fora das médias
+COLUNAS_VAZIO_IGNORADO = {COL_MEDIA_VISITA, "% Pend. Agente", "Pend. Agente"}
 
 # Colunas de texto: chave interna -> possíveis nomes na planilha
 COLS_TXT_ALVO = {
@@ -240,12 +259,15 @@ def _resolver_colunas(nomes):
     return txt, num, usar
 
 
-def _para_numerico(serie):
-    """Converte para número; só passa por texto quando a coluna realmente é texto."""
+def _para_numerico(serie, manter_vazio=False):
+    """Converte para número; só passa por texto quando a coluna realmente é texto.
+    manter_vazio=True: célula vazia continua vazia (NaN) em vez de virar 0."""
     if pd.api.types.is_numeric_dtype(serie):
         v = pd.to_numeric(serie, errors="coerce")
     else:
         v = pd.to_numeric(serie.astype(str).str.replace(",", ".", regex=False), errors="coerce")
+    if manter_vazio:
+        return v.astype("float64")
     v = v.fillna(0.0)
     # Se todos os valores são inteiros, guarda como int32 (metade da memória, soma exata)
     arr = v.to_numpy()
@@ -326,8 +348,11 @@ def _montar_base(obter, n, txt, num):
             saida[nome_final] = pd.Series("Não Informado", index=idx)
 
     for nome_std, c_orig in num.items():
+        ignora_vazio = nome_std in COLUNAS_VAZIO_IGNORADO
         if c_orig:
-            saida[nome_std] = _para_numerico(obter(c_orig))
+            saida[nome_std] = _para_numerico(obter(c_orig), manter_vazio=ignora_vazio)
+        elif ignora_vazio:
+            saida[nome_std] = pd.Series(np.nan, index=idx, dtype="float64")
         else:
             saida[nome_std] = pd.Series(0, index=idx, dtype="int32")
 
@@ -429,6 +454,12 @@ df = df_raw  # sem .copy(): economiza memória (df_raw nunca é alterado depois)
 # 3. TÍTULO, BOTÕES DE AÇÃO E FILTROS COMPACTOS
 # ----------------------------------------------------
 st.title("Painel Antivetorial")
+
+if df_raw[COL_MEDIA_VISITA].notna().sum() == 0:
+    st.warning(
+        f"A coluna '{COL_MEDIA_VISITA}' não foi encontrada (ou está toda vazia) no arquivo de dados. "
+        "Gere o parquet de novo com o preparar_parquet.py e suba no GitHub."
+    )
 
 col_b1, col_b2, col_b3 = st.columns([2, 1, 1])
 
@@ -564,7 +595,8 @@ with col_ind_esq:
         </div>
     """, unsafe_allow_html=True)
 
-    media_visita_agente = df.groupby("Agente")["% Pend. Agente"].mean().mean() if len(df) > 0 else 0.0
+    # média simples da coluna "Média de Imóveis Visitados / Dia" (células vazias ficam de fora)
+    media_visita_agente = df[COL_MEDIA_VISITA].mean() if len(df) > 0 else 0.0
     if pd.isna(media_visita_agente): media_visita_agente = 0.0
 
     st.markdown(f"""
@@ -605,6 +637,63 @@ with col_ind_dir:
         yaxis=dict(autorange="reversed")
     )
     st.plotly_chart(fig_itr, use_container_width=True)
+
+st.markdown("---")
+
+# ----------------------------------------------------
+# 4B. SEÇÃO: ACESSO E PENDÊNCIAS (logo abaixo de ÍNDICES)
+# ----------------------------------------------------
+st.header("ACESSO E PENDÊNCIAS")
+_log("seção: ACESSO E PENDÊNCIAS")
+
+if len(df) > 0:
+    agentes_val = df[df["Agente"] != "Não Informado"]
+    tot_pend_ag = agentes_val.groupby("Agente")["Pend. Agente"].sum(min_count=1).mean()
+    if pd.isna(tot_pend_ag): tot_pend_ag = 0.0
+    
+    pct_pend_ag = agentes_val.groupby("Agente")["% Pend. Agente"].mean().mean()
+    if pd.isna(pct_pend_ag): pct_pend_ag = 0.0
+else:
+    tot_pend_ag = 0.0
+    pct_pend_ag = 0.0
+
+c_ap1, c_ap2, c_ap3, c_ap4, c_ap5 = st.columns(5)
+
+with c_ap1:
+    st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-label">Imóveis fechados</div>
+            <div class="metric-number">{formatar_numero_br(df["Imov. Fech."].sum())}</div>
+        </div>
+    """, unsafe_allow_html=True)
+with c_ap2:
+    st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-label">Imóveis recusados</div>
+            <div class="metric-number">{formatar_numero_br(df["Imov. Recus."].sum())}</div>
+        </div>
+    """, unsafe_allow_html=True)
+with c_ap3:
+    st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-label">Imóveis recuperados</div>
+            <div class="metric-number">{formatar_numero_br(df["Imov. Recup."].sum())}</div>
+        </div>
+    """, unsafe_allow_html=True)
+with c_ap4:
+    st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-label">Imóveis pendentes</div>
+            <div class="metric-number">{formatar_numero_br(tot_pend_ag, casas=1)}</div>
+        </div>
+    """, unsafe_allow_html=True)
+with c_ap5:
+    st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-label">Pendência de visitas (%)</div>
+            <div class="metric-number">{formatar_numero_br(pct_pend_ag, casas=2, eh_porcentagem=False)}</div>
+        </div>
+    """, unsafe_allow_html=True)
 
 st.markdown("---")
 
@@ -927,7 +1016,7 @@ with c_pe5:
 col_top1, col_top2 = st.columns(2)
 
 if len(df) > 0:
-    df_ag_pend = df[df["Agente"] != "Não Informado"].groupby("Agente")["Pend. Agente"].sum().reset_index()
+    df_ag_pend = df[df["Agente"] != "Não Informado"].groupby("Agente")["Pend. Agente"].sum(min_count=1).dropna().reset_index()
 
     with col_top1:
         df_top10_menos = df_ag_pend.sort_values(by="Pend. Agente", ascending=True).head(10)
@@ -951,11 +1040,16 @@ if len(df) > 0:
 
 # Diagrama de Dispersão
 st.subheader("Imóveis visitados por agente por dia (padrão: 20 por dia)")
-if df["dt_evento"].notna().any() and len(df) > 0:
-    df_disp_ag = df[df["Agente"] != "Não Informado"].groupby(["Agente", df["dt_evento"].dt.date])["Total Imóveis"].sum().reset_index()
-    
+df_disp_base = df[(df["Agente"] != "Não Informado") & df["dt_evento"].notna() & df[COL_MEDIA_VISITA].notna()]
+if len(df_disp_base) > 0:
+    # um ponto por agente em cada dia (se o agente tiver 2 linhas no mesmo dia, usa a média delas)
+    df_disp_ag = (
+        df_disp_base.assign(Data=df_disp_base["dt_evento"].dt.normalize())
+        .groupby(["Agente", "Data"], as_index=False)[COL_MEDIA_VISITA].mean()
+    )
+
     fig_disp = px.scatter(
-        df_disp_ag, x="Total Imóveis", y="Total Imóveis", hover_data=["Agente"],
+        df_disp_ag, x="Data", y=COL_MEDIA_VISITA, hover_data=["Agente"],
         color_discrete_sequence=[HEX_PRIMARY],
         title="Imóveis visitados por agente por dia"
     )
@@ -963,73 +1057,17 @@ if df["dt_evento"].notna().any() and len(df) > 0:
         y=20, line_dash="solid", line_color="red",
         annotation_text="média de visita/agente/dia (20)", annotation_position="top left"
     )
-    
-    max_val_y = max(df_disp_ag["Total Imóveis"].max() if len(df_disp_ag) > 0 else 40, 40)
+
+    max_val_y = max(df_disp_ag[COL_MEDIA_VISITA].max(), 40)
     fig_disp.update_layout(
         paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG,
         font=dict(color=HEX_TEXT, weight="bold"),
-        yaxis=dict(dtick=20, range=[0, max_val_y + 10]),
-        xaxis_title="Imóveis Visitados",
-        yaxis_title="Imóveis Visitados (Eixo Y)"
+        xaxis=dict(title="Data", tickformat="%d/%m/%Y"),
+        yaxis=dict(title="Imóveis visitados por dia", dtick=20, range=[0, max_val_y + 10]),
     )
     st.plotly_chart(fig_disp, use_container_width=True)
 
 st.markdown("---")
-
-# ----------------------------------------------------
-# 10. SEÇÃO: ACESSO E PENDÊNCIAS
-# ----------------------------------------------------
-st.header("ACESSO E PENDÊNCIAS")
-_log("seção: ACESSO E PENDÊNCIAS")
-
-if len(df) > 0:
-    agentes_val = df[df["Agente"] != "Não Informado"]
-    tot_pend_ag = agentes_val.groupby("Agente")["Pend. Agente"].sum().mean()
-    if pd.isna(tot_pend_ag): tot_pend_ag = 0.0
-    
-    pct_pend_ag = agentes_val.groupby("Agente")["% Pend. Agente"].mean().mean()
-    if pd.isna(pct_pend_ag): pct_pend_ag = 0.0
-else:
-    tot_pend_ag = 0.0
-    pct_pend_ag = 0.0
-
-c_ap1, c_ap2, c_ap3, c_ap4, c_ap5 = st.columns(5)
-
-with c_ap1:
-    st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">Imóveis fechados</div>
-            <div class="metric-number">{formatar_numero_br(df["Imov. Fech."].sum())}</div>
-        </div>
-    """, unsafe_allow_html=True)
-with c_ap2:
-    st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">Imóveis recusados</div>
-            <div class="metric-number">{formatar_numero_br(df["Imov. Recus."].sum())}</div>
-        </div>
-    """, unsafe_allow_html=True)
-with c_ap3:
-    st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">Imóveis recuperados</div>
-            <div class="metric-number">{formatar_numero_br(df["Imov. Recup."].sum())}</div>
-        </div>
-    """, unsafe_allow_html=True)
-with c_ap4:
-    st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">Imóveis pendentes</div>
-            <div class="metric-number">{formatar_numero_br(tot_pend_ag, casas=1)}</div>
-        </div>
-    """, unsafe_allow_html=True)
-with c_ap5:
-    st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">Pendência de visitas (%)</div>
-            <div class="metric-number">{formatar_numero_br(pct_pend_ag, casas=2, eh_porcentagem=False)}</div>
-        </div>
-    """, unsafe_allow_html=True)
 
 # 11. RODAPÉ DE AUTORIA
 # ----------------------------------------------------
