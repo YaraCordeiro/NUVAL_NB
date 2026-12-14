@@ -185,7 +185,10 @@ def classificar_iip(valor):
 
 # Colunas numéricas: nome padrão -> possíveis nomes na planilha
 COLS_NUM_ALVO = [
-    ("Imóveis Positivos", ["Imoveis Positivos"]),
+    ("Imov. Pos. Ae aeg.", ["Imov. Pos. Ae aeg"]),
+    ("Dep. Pos. Ae aeg.", ["Dep. Pos. Ae aeg"]),
+    ("Imov. PE - depósitos tratados", ["Imov. PE - depositos tratados", "Imov. PE - deposito tratado"]),
+    ("Dias Trabalhados", ["Dias Trabalhados"]),
     ("Total Inspecionados", ["Total Inspecionados"]),
     ("Total Dep. Pos. Ae aeg.", ["Total Dep. Pos. Ae aeg", "Total Dep Pos Ae aeg"]),
     ("% Pend. Agente", ["% Pend. Agente", "Pend. Agente %"]),
@@ -220,7 +223,7 @@ COLS_NUM_ALVO = [
 
 COL_MEDIA_VISITA = "Média de Imóveis Visitados / Dia"
 # Colunas em que célula vazia significa "sem informação" (e não 0): ficam de fora das médias
-COLUNAS_VAZIO_IGNORADO = {COL_MEDIA_VISITA, "% Pend. Agente", "Pend. Agente"}
+COLUNAS_VAZIO_IGNORADO = {COL_MEDIA_VISITA, "% Pend. Agente", "Pend. Agente", "Dias Trabalhados"}
 
 # Colunas de texto: chave interna -> possíveis nomes na planilha
 COLS_TXT_ALVO = {
@@ -255,11 +258,22 @@ def _resolver_colunas(nomes):
     """Descobre, a partir dos nomes do arquivo, quais colunas originais serão usadas."""
     mapa_colunas = {normalizar_chave(col): col for col in nomes}
 
+    # nomes iguais ignorando o ponto final ("Dep. Pos. Ae aeg." = "Dep. Pos. Ae aeg")
+    mapa_sem_ponto = {}
+    for k_norm, col_orig in mapa_colunas.items():
+        mapa_sem_ponto.setdefault(k_norm.rstrip("."), col_orig)
+
     def buscar_col(termos):
+        # 1º) nome exato (evita pegar "Total Dep. Pos. Ae aeg." no lugar de "Dep. Pos. Ae aeg.")
         for t in termos:
             t_norm = normalizar_chave(t)
             if t_norm in mapa_colunas:
                 return mapa_colunas[t_norm]
+            if t_norm.rstrip(".") in mapa_sem_ponto:
+                return mapa_sem_ponto[t_norm.rstrip(".")]
+        # 2º) só então, nome que CONTÉM o termo
+        for t in termos:
+            t_norm = normalizar_chave(t)
             for k_norm, col_orig in mapa_colunas.items():
                 if t_norm in k_norm:
                     return col_orig
@@ -518,7 +532,7 @@ df = df_raw  # sem .copy(): economiza memória (df_raw nunca é alterado depois)
 # ----------------------------------------------------
 st.title("Painel Antivetorial")
 
-for _col in [COL_MEDIA_VISITA, "% Pend. Agente", "Pend. Agente"]:
+for _col in ["Dias Trabalhados", "% Pend. Agente", "Pend. Agente"]:
     if df_raw[_col].notna().sum() == 0:
         st.warning(
             f"A coluna '{_col}' não foi encontrada ou está toda vazia no arquivo de dados; "
@@ -541,60 +555,84 @@ with col_b3:
 
 st.markdown("---")
 
-# Filtros Temporais
-ano_atual = datetime.datetime.now().year
-dt_ini_padrao = datetime.date(ano_atual, 1, 1)
-dt_fim_padrao = datetime.date(ano_atual, 12, 31)
+# Filtros: ficam em "rascunho" (w_*) até clicar em Filtrar; o painel inteiro usa os valores aplicados (a_*)
+try:
+    from zoneinfo import ZoneInfo
+    hoje = datetime.datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+except Exception:
+    hoje = datetime.date.today()
+dt_ini_padrao = hoje.replace(day=1)   # início do mês atual
+dt_fim_padrao = hoje                  # dia de hoje
 
-for k in ["f_dt_ini", "f_dt_fim", "f_se", "f_nurv", "f_ra", "f_ativ", "f_ag"]:
-    if k not in st.session_state:
-        if k == "f_dt_ini": st.session_state[k] = dt_ini_padrao
-        elif k == "f_dt_fim": st.session_state[k] = dt_fim_padrao
-        else: st.session_state[k] = []
+FILTROS_PADRAO = {"dt_ini": dt_ini_padrao, "dt_fim": dt_fim_padrao,
+                  "se": [], "nurv": [], "ra": [], "ativ": [], "ag": []}
+
+def _padrao(k):
+    v = FILTROS_PADRAO[k]
+    return list(v) if isinstance(v, list) else v
+
+for k in FILTROS_PADRAO:
+    st.session_state.setdefault("w_" + k, _padrao(k))
+    st.session_state.setdefault("a_" + k, _padrao(k))
+
+def aplicar_filtros():
+    for k in FILTROS_PADRAO:
+        v = st.session_state["w_" + k]
+        st.session_state["a_" + k] = _padrao(k) if v is None else (list(v) if isinstance(v, list) else v)
 
 def limpar_filtros():
-    st.session_state["f_dt_ini"] = dt_ini_padrao
-    st.session_state["f_dt_fim"] = dt_fim_padrao
-    for k in ["f_se", "f_nurv", "f_ra", "f_ativ", "f_ag"]:
-        st.session_state[k] = []
+    for k in FILTROS_PADRAO:
+        st.session_state["w_" + k] = _padrao(k)
+        st.session_state["a_" + k] = _padrao(k)
 
 with st.expander("🔍 FILTROS DE PESQUISA", expanded=True):
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    
+
     with c1:
-        dt_ini = st.date_input("De (Data do Evento)", value=st.session_state["f_dt_ini"], format="DD/MM/YYYY")
+        st.date_input("De (Data do Evento)", key="w_dt_ini", format="DD/MM/YYYY")
     with c2:
-        dt_fim = st.date_input("Até (Data do Evento)", value=st.session_state["f_dt_fim"], format="DD/MM/YYYY")
+        st.date_input("Até (Data do Evento)", key="w_dt_fim", format="DD/MM/YYYY")
     with c3:
         opts = sorted([x for x in df_raw["Semana epidemiológica"].dropna().unique() if x != "N/A"], key=chave_se)
-        sel_se = st.multiselect("Semana epidemiológica", opts, key="f_se")
+        st.multiselect("Semana epidemiológica", opts, key="w_se")
     with c4:
         opts = sorted([x for x in df_raw["Núcleo de Vigilância"].dropna().unique() if x != "Não Informado"])
-        sel_nurv = st.multiselect("Núcleo de Vigilância", opts, key="f_nurv")
+        st.multiselect("Núcleo de Vigilância", opts, key="w_nurv")
     with c5:
         opts = sorted([x for x in df_raw["Região Administrativa"].dropna().unique() if x != "Não Informado"])
-        sel_ra = st.multiselect("Região Administrativa", opts, key="f_ra")
+        st.multiselect("Região Administrativa", opts, key="w_ra")
     with c6:
         opts = sorted([x for x in df_raw["Atividade"].dropna().unique() if x != "Não Informado"])
-        sel_ativ = st.multiselect("Atividade", opts, key="f_ativ")
+        st.multiselect("Atividade", opts, key="w_ativ")
 
-    c_ag1, c_ag2 = st.columns([5, 1])
+    c_ag1, c_ag2, c_ag3 = st.columns([4, 1, 1])
     with c_ag1:
         opts = sorted([x for x in df_raw["Agente"].dropna().unique() if x != "Não Informado"])
-        sel_ag = st.multiselect("Agente", opts, key="f_ag")
+        st.multiselect("Agente", opts, key="w_ag")
     with c_ag2:
         st.markdown("<br>", unsafe_allow_html=True)
-        st.button("🧹 Limpar Todos os Filtros", on_click=limpar_filtros, use_container_width=True)
+        st.button("🔎 Filtrar", on_click=aplicar_filtros, type="primary", use_container_width=True)
+    with c_ag3:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.button("🧹 Limpar todos os filtros", on_click=limpar_filtros, use_container_width=True)
 
-# Aplicação Otimizada dos Filtros
+_dt_ini = st.session_state["a_dt_ini"] or dt_ini_padrao
+_dt_fim = st.session_state["a_dt_fim"] or dt_fim_padrao
+_pendentes = any(st.session_state["w_" + k] != st.session_state["a_" + k] for k in FILTROS_PADRAO)
+st.caption(
+    f"Filtro aplicado: {_dt_ini.strftime('%d/%m/%Y')} a {_dt_fim.strftime('%d/%m/%Y')}"
+    + ("  |  ⚠️ há alterações ainda não aplicadas: clique em **Filtrar**." if _pendentes else "")
+)
+
+# Aplicação Otimizada dos Filtros (vale para TODO o painel: cartões, gráficos e exportação)
 mask = pd.Series(True, index=df.index)
 if df["dt_evento"].notna().any():
-    mask &= (df["dt_evento"] >= pd.Timestamp(dt_ini)) & (df["dt_evento"] < pd.Timestamp(dt_fim) + pd.Timedelta(days=1))
-if st.session_state["f_se"]: mask &= df["Semana epidemiológica"].isin(st.session_state["f_se"])
-if st.session_state["f_nurv"]: mask &= df["Núcleo de Vigilância"].isin(st.session_state["f_nurv"])
-if st.session_state["f_ra"]: mask &= df["Região Administrativa"].isin(st.session_state["f_ra"])
-if st.session_state["f_ativ"]: mask &= df["Atividade"].isin(st.session_state["f_ativ"])
-if st.session_state["f_ag"]: mask &= df["Agente"].isin(st.session_state["f_ag"])
+    mask &= (df["dt_evento"] >= pd.Timestamp(_dt_ini)) & (df["dt_evento"] < pd.Timestamp(_dt_fim) + pd.Timedelta(days=1))
+if st.session_state["a_se"]: mask &= df["Semana epidemiológica"].isin(st.session_state["a_se"])
+if st.session_state["a_nurv"]: mask &= df["Núcleo de Vigilância"].isin(st.session_state["a_nurv"])
+if st.session_state["a_ra"]: mask &= df["Região Administrativa"].isin(st.session_state["a_ra"])
+if st.session_state["a_ativ"]: mask &= df["Atividade"].isin(st.session_state["a_ativ"])
+if st.session_state["a_ag"]: mask &= df["Agente"].isin(st.session_state["a_ag"])
 
 df = df[mask]
 _log(f"filtros aplicados: {len(df):,} linhas")
@@ -640,7 +678,7 @@ col_ind_esq, col_ind_dir = st.columns([1, 2])
 
 with col_ind_esq:
     tot_insp = df["Total Inspecionados"].sum()
-    tot_pos = df["Imóveis Positivos"].sum()
+    tot_pos = df["Imov. Pos. Ae aeg."].sum()
     iip_val = (tot_pos / tot_insp * 100) if tot_insp > 0 else 0.0
     
     st.markdown(f"""
@@ -651,7 +689,7 @@ with col_ind_esq:
         </div>
     """, unsafe_allow_html=True)
     
-    tot_dep_pos = df["Total Dep. Pos. Ae aeg."].sum()
+    tot_dep_pos = df["Dep. Pos. Ae aeg."].sum()
     ib_val = (tot_dep_pos / tot_insp * 100) if tot_insp > 0 else 0.0
     st.markdown(f"""
         <div class="metric-card">
@@ -660,15 +698,6 @@ with col_ind_esq:
         </div>
     """, unsafe_allow_html=True)
 
-    # média simples da coluna "Média de Imóveis Visitados / Dia" (células vazias ficam de fora)
-    media_visita_agente = df[COL_MEDIA_VISITA].mean() if len(df) > 0 else np.nan
-
-    st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">Média de visita por agente</div>
-            <div class="metric-number">{formatar_ou_traco(media_visita_agente, casas=2)}</div>
-        </div>
-    """, unsafe_allow_html=True)
 
 with col_ind_dir:
     dep_cols_itr = [
@@ -710,14 +739,11 @@ st.markdown("---")
 st.header("ACESSO E PENDÊNCIAS")
 _log("seção: ACESSO E PENDÊNCIAS")
 
-if len(df) > 0:
-    agentes_val = df[df["Agente"] != "Não Informado"]
-    tot_pend_ag = agentes_val.groupby("Agente")["Pend. Agente"].sum(min_count=1).mean()
-    
-    pct_pend_ag = agentes_val.groupby("Agente")["% Pend. Agente"].mean().mean()
-else:
-    tot_pend_ag = np.nan
-    pct_pend_ag = np.nan
+# Imóveis pendentes = soma de "Pend. Agente"; Pendência de visitas (%) = pendentes ÷ Total Imóveis × 100
+_tem_pend = df["Pend. Agente"].notna()
+tot_pend = df.loc[_tem_pend, "Pend. Agente"].sum() if _tem_pend.any() else np.nan
+_den_pend = df.loc[_tem_pend, "Total Imóveis"].sum()
+pct_pend = (tot_pend / _den_pend * 100) if (_tem_pend.any() and _den_pend > 0) else np.nan
 
 c_ap1, c_ap2, c_ap3, c_ap4, c_ap5 = st.columns(5)
 
@@ -746,14 +772,14 @@ with c_ap4:
     st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">Imóveis pendentes</div>
-            <div class="metric-number">{formatar_ou_traco(tot_pend_ag, casas=1)}</div>
+            <div class="metric-number">{formatar_ou_traco(tot_pend)}</div>
         </div>
     """, unsafe_allow_html=True)
 with c_ap5:
     st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">Pendência de visitas (%)</div>
-            <div class="metric-number">{formatar_ou_traco(pct_pend_ag, casas=2)}</div>
+            <div class="metric-number">{"—" if pd.isna(pct_pend) else formatar_numero_br(pct_pend, casas=2, eh_porcentagem=True)}</div>
         </div>
     """, unsafe_allow_html=True)
 
@@ -778,9 +804,9 @@ with col_vg1:
     st.plotly_chart(fig_se1, use_container_width=True)
 
 with col_vg2:
-    df_se_iip = df.groupby("Semana epidemiológica").agg({"Imóveis Positivos": "sum", "Total Inspecionados": "sum"}).reset_index()
+    df_se_iip = df.groupby("Semana epidemiológica").agg({"Imov. Pos. Ae aeg.": "sum", "Total Inspecionados": "sum"}).reset_index()
     df_se_iip = df_se_iip.sort_values(by="Semana epidemiológica", key=lambda s: s.map(chave_se))
-    df_se_iip["IIP"] = np.where(df_se_iip["Total Inspecionados"] > 0, (df_se_iip["Imóveis Positivos"] / df_se_iip["Total Inspecionados"]) * 100, 0.0)
+    df_se_iip["IIP"] = np.where(df_se_iip["Total Inspecionados"] > 0, (df_se_iip["Imov. Pos. Ae aeg."] / df_se_iip["Total Inspecionados"]) * 100, 0.0)
     
     fig_se2 = px.bar(
         df_se_iip, x="Semana epidemiológica", y="IIP",
@@ -838,8 +864,8 @@ with col_vg4:
 # IIP por Região Administrativa
 st.subheader("IIP por Região Administrativa")
 if len(df) > 0:
-    df_ra_iip = df.groupby("Região Administrativa").agg({"Imóveis Positivos": "sum", "Total Inspecionados": "sum"}).reset_index()
-    df_ra_iip["IIP (%)"] = np.where(df_ra_iip["Total Inspecionados"] > 0, (df_ra_iip["Imóveis Positivos"] / df_ra_iip["Total Inspecionados"]) * 100, 0.0)
+    df_ra_iip = df.groupby("Região Administrativa").agg({"Imov. Pos. Ae aeg.": "sum", "Total Inspecionados": "sum"}).reset_index()
+    df_ra_iip["IIP (%)"] = np.where(df_ra_iip["Total Inspecionados"] > 0, (df_ra_iip["Imov. Pos. Ae aeg."] / df_ra_iip["Total Inspecionados"]) * 100, 0.0)
     df_ra_iip = df_ra_iip.sort_values(by="IIP (%)", ascending=False)
     
     fig_ra_iip = px.bar(
@@ -853,9 +879,15 @@ if len(df) > 0:
     df_ra_iip["Classificação"] = df_ra_iip["IIP (%)"].apply(classificar_iip)
     df_ra_iip["IIP Formatado"] = df_ra_iip["IIP (%)"].apply(lambda x: formatar_numero_br(x, casas=2, eh_porcentagem=True))
     
+    # Ordem: Risco primeiro, depois Alerta, depois Satisfatório; dentro de cada grupo, do maior IIP para o menor
+    df_ra_iip["_grupo"] = df_ra_iip["IIP (%)"].map(lambda v: 0 if v > 3.9 else (1 if v >= 1.0 else 2))
+    df_ra_grid = df_ra_iip.sort_values(
+        ["_grupo", "IIP (%)", "Região Administrativa"], ascending=[True, False, True]
+    ).reset_index(drop=True)
+
     st.write("**Classificação por Região Administrativa:**")
     cols_grid = st.columns(4)
-    for idx, row in df_ra_iip.iterrows():
+    for idx, row in df_ra_grid.iterrows():   # idx = posição já ordenada (antes usava o índice antigo e embaralhava)
         col_curr = cols_grid[idx % 4]
         col_curr.markdown(f"""
             <div style="background-color: white; padding: 8px; border-radius: 5px; margin-bottom: 5px; border: 1px solid #ccc; text-align: center;">
@@ -907,6 +939,39 @@ with col_nu_b:
     fig_nu_pend.update_layout(paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG, font=dict(color=HEX_TEXT, weight="bold"), yaxis={'categoryorder': 'total ascending'})
     st.plotly_chart(fig_nu_pend, use_container_width=True)
 
+# TOP 10 Agentes
+def _barras_top10(dados, titulo, cor, crescente):
+    """TOP 10 só com números inteiros >= 0. Empate (ex.: vários agentes com 0) fica em ordem alfabética."""
+    dados = dados.copy()
+    dados["Pend. Agente"] = np.rint(dados["Pend. Agente"].clip(lower=0)).astype("int64")
+    dados = dados.sort_values(["Pend. Agente", "Agente"], ascending=[crescente, True]).head(10).reset_index(drop=True)
+    dados["Texto"] = dados["Pend. Agente"].map(formatar_numero_br)
+    maior = int(dados["Pend. Agente"].max()) if len(dados) else 0
+    fig = px.bar(
+        dados, x="Pend. Agente", y="Agente", orientation="h", text="Texto",
+        title=titulo, color_discrete_sequence=[cor]
+    )
+    fig.update_traces(textposition="outside", cliponaxis=False)
+    fig.update_layout(
+        paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG, font=dict(color=HEX_TEXT, weight="bold"),
+        # eixo começa em 0 e só mostra inteiros (nunca negativo nem 0,5)
+        xaxis=dict(range=[0, max(1, maior * 1.15)], tickformat="d", dtick=1 if maior <= 10 else None),
+        # a ordem da tabela (já desempatada por nome) é a ordem do gráfico, de cima para baixo
+        yaxis=dict(categoryorder="array", categoryarray=list(dados["Agente"]), autorange="reversed"),
+    )
+    return fig
+
+col_top1, col_top2 = st.columns(2)
+
+if len(df) > 0:
+    df_ag_pend = df[df["Agente"] != "Não Informado"].groupby("Agente")["Pend. Agente"].sum(min_count=1).dropna().reset_index()
+
+    with col_top1:
+        st.plotly_chart(_barras_top10(df_ag_pend, "TOP 10 Agentes com MENOS Pendências", HEX_PRIMARY, True), use_container_width=True)
+
+    with col_top2:
+        st.plotly_chart(_barras_top10(df_ag_pend, "TOP 10 Agentes com MAIS Pendências", HEX_SECONDARY, False), use_container_width=True)
+
 st.markdown("---")
 
 # ----------------------------------------------------
@@ -945,20 +1010,20 @@ st.markdown("---")
 # ----------------------------------------------------
 st.header("SITUAÇÃO ENTOMOLÓGICA")
 _log("seção: SITUAÇÃO ENTOMOLÓGICA")
-c_se1, c_se2, c_se3, c_se4 = st.columns(4)
+c_se1, c_se2, c_se3 = st.columns(3)
 
 with c_se1:
     st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">Imóveis positivos (Ae. aegypti)</div>
-            <div class="metric-number">{formatar_numero_br(df["Imóveis Positivos"].sum())}</div>
+            <div class="metric-number">{formatar_numero_br(df["Imov. Pos. Ae aeg."].sum())}</div>
         </div>
     """, unsafe_allow_html=True)
 with c_se2:
     st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">Depósitos positivos (Ae. aegypti)</div>
-            <div class="metric-number">{formatar_numero_br(df["Total Dep. Pos. Ae aeg."].sum())}</div>
+            <div class="metric-number">{formatar_numero_br(df["Dep. Pos. Ae aeg."].sum())}</div>
         </div>
     """, unsafe_allow_html=True)
 with c_se3:
@@ -966,13 +1031,6 @@ with c_se3:
         <div class="metric-card">
             <div class="metric-label">Imóveis positivos (outros culicídeos)</div>
             <div class="metric-number">{formatar_numero_br(df["Imov. Pos. outros culicídeos"].sum())}</div>
-        </div>
-    """, unsafe_allow_html=True)
-with c_se4:
-    st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">Depósitos positivos (outros culicídeos)</div>
-            <div class="metric-number">{formatar_numero_br(df["Dep. Pos. outros culicídeos"].sum())}</div>
         </div>
     """, unsafe_allow_html=True)
 
@@ -1009,8 +1067,8 @@ with c_cv3:
 with c_cv4:
     st.markdown(f"""
         <div class="metric-card">
-            <div class="metric-label">Pontos Estratégicos (PE) tratados</div>
-            <div class="metric-number">{formatar_numero_br(df["Total Imov. PE Trat."].sum())}</div>
+            <div class="metric-label">Pontos estratégicos tratados</div>
+            <div class="metric-number">{formatar_numero_br(df["Imov. PE - depósitos tratados"].sum())}</div>
         </div>
     """, unsafe_allow_html=True)
 
@@ -1025,20 +1083,19 @@ _log("seção: PRODUTIVIDADE E ESFORÇO")
 if len(df) > 0:
     agentes_validos = df[df["Agente"] != "Não Informado"]
     qtd_agentes = len(agentes_validos["Agente"].unique())
-    pessoa_dia = agentes_validos.groupby("Agente")["dt_evento"].nunique().sum() if df["dt_evento"].notna().any() else 0
+    # Pessoa-dia = pares distintos Agente x dia com lançamento no período filtrado.
+    # ("Dias Trabalhados" é um contador acumulado por agente; somá-lo superestimaria o período.)
+    pessoa_dia = agentes_validos.groupby("Agente")["dt_evento"].apply(lambda s: s.dt.normalize().nunique()).sum() if df["dt_evento"].notna().any() else 0
     
     tot_insp_prod = df["Total Inspecionados"].sum()
     insp_pessoa_dia = (tot_insp_prod / pessoa_dia) if pessoa_dia > 0 else 0.0
     
-    tot_dep_pos_prod = df["Total Dep. Pos. Ae aeg."].sum()
-    dep_pessoa_dia = (tot_dep_pos_prod / pessoa_dia) if pessoa_dia > 0 else 0.0
 else:
     qtd_agentes = 0
     pessoa_dia = 0
     insp_pessoa_dia = 0.0
-    dep_pessoa_dia = 0.0
 
-c_pe1, c_pe2, c_pe3, c_pe4, c_pe5 = st.columns(5)
+c_pe1, c_pe2, c_pe3, c_pe4 = st.columns(4)
 
 with c_pe1:
     st.markdown(f"""
@@ -1064,56 +1121,25 @@ with c_pe3:
 with c_pe4:
     st.markdown(f"""
         <div class="metric-card">
-            <div class="metric-label">Depósitos inspec./pessoa-dia</div>
-            <div class="metric-number">{formatar_numero_br(dep_pessoa_dia, casas=2)}</div>
-        </div>
-    """, unsafe_allow_html=True)
-with c_pe5:
-    st.markdown(f"""
-        <div class="metric-card">
             <div class="metric-label">Pontos Estratégicos visitados</div>
             <div class="metric-number">{formatar_numero_br(df["Imov. PE"].sum())}</div>
         </div>
     """, unsafe_allow_html=True)
 
-# TOP 10 Agentes
-col_top1, col_top2 = st.columns(2)
-
-if len(df) > 0:
-    df_ag_pend = df[df["Agente"] != "Não Informado"].groupby("Agente")["Pend. Agente"].sum(min_count=1).dropna().reset_index()
-
-    with col_top1:
-        df_top10_menos = df_ag_pend.sort_values(by="Pend. Agente", ascending=True).head(10)
-        df_top10_menos["Texto"] = df_top10_menos["Pend. Agente"].apply(formatar_numero_br)
-        fig_top_menos = px.bar(
-            df_top10_menos, x="Pend. Agente", y="Agente", orientation="h", text="Texto",
-            title="TOP 10 Agentes com MENOS Pendências", color_discrete_sequence=[HEX_PRIMARY]
-        )
-        fig_top_menos.update_layout(paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG, font=dict(color=HEX_TEXT, weight="bold"), yaxis={'categoryorder': 'total descending'})
-        st.plotly_chart(fig_top_menos, use_container_width=True)
-
-    with col_top2:
-        df_top10_mais = df_ag_pend.sort_values(by="Pend. Agente", ascending=False).head(10)
-        df_top10_mais["Texto"] = df_top10_mais["Pend. Agente"].apply(formatar_numero_br)
-        fig_top_mais = px.bar(
-            df_top10_mais, x="Pend. Agente", y="Agente", orientation="h", text="Texto",
-            title="TOP 10 Agente com MAIS Pendências", color_discrete_sequence=[HEX_SECONDARY]
-        )
-        fig_top_mais.update_layout(paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG, font=dict(color=HEX_TEXT, weight="bold"), yaxis={'categoryorder': 'total descending'})
-        st.plotly_chart(fig_top_mais, use_container_width=True)
-
 # Diagrama de Dispersão
-st.subheader("Imóveis visitados por agente por dia (padrão: 20 por dia)")
-df_disp_base = df[(df["Agente"] != "Não Informado") & df["dt_evento"].notna() & df[COL_MEDIA_VISITA].notna()]
+st.header("IMÓVEIS VISITADOS POR AGENTE/ DIA (PADRÃO: 20/DIA)")
+df_disp_base = df[(df["Agente"] != "Não Informado") & df["dt_evento"].notna() & df["Dias Trabalhados"].notna()]
 if len(df_disp_base) > 0:
-    # um ponto por agente em cada dia (se o agente tiver 2 linhas no mesmo dia, usa a média delas)
+    # um ponto por agente em cada dia trabalhado: x = Dias Trabalhados, y = Total Imóveis do dia
     df_disp_ag = (
         df_disp_base.assign(Data=df_disp_base["dt_evento"].dt.normalize())
-        .groupby(["Agente", "Data"], as_index=False)[COL_MEDIA_VISITA].mean()
+        .groupby(["Agente", "Data"], as_index=False)
+        .agg(**{"Dias Trabalhados": ("Dias Trabalhados", "max"), "Total Imóveis": ("Total Imóveis", "sum")})
     )
 
     fig_disp = px.scatter(
-        df_disp_ag, x="Data", y=COL_MEDIA_VISITA, hover_data=["Agente"],
+        df_disp_ag, x="Dias Trabalhados", y="Total Imóveis",
+        hover_data={"Agente": True, "Data": "|%d/%m/%Y"},
         color_discrete_sequence=[HEX_PRIMARY],
         title="Imóveis visitados por agente por dia"
     )
@@ -1122,14 +1148,16 @@ if len(df_disp_base) > 0:
         annotation_text="média de visita/agente/dia (20)", annotation_position="top left"
     )
 
-    max_val_y = max(df_disp_ag[COL_MEDIA_VISITA].max(), 40)
+    max_val_y = max(df_disp_ag["Total Imóveis"].max(), 40)
     fig_disp.update_layout(
         paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG,
         font=dict(color=HEX_TEXT, weight="bold"),
-        xaxis=dict(title="Data", tickformat="%d/%m/%Y"),
-        yaxis=dict(title="Imóveis visitados por dia", dtick=20, range=[0, max_val_y + 10]),
+        xaxis=dict(title="Dias trabalhados"),
+        yaxis=dict(title="Imóveis visitados (Total Imóveis)", dtick=20, range=[0, max_val_y + 10]),
     )
     st.plotly_chart(fig_disp, use_container_width=True)
+else:
+    st.info("Sem dados de Dias Trabalhados para o filtro selecionado.")
 
 st.markdown("---")
 
@@ -1137,7 +1165,7 @@ st.markdown("---")
 # ----------------------------------------------------
 st.markdown(
     f"""
-    <div style="text-align: center; color: {HEX_TEXT}; margin-top: 30px; padding: 10px; font-size: 12px; font-weight: bold;">
+    <div style="text-align: left; color: {HEX_TEXT}; margin-top: 30px; padding: 10px; font-size: 12px; font-weight: bold;">
         <b>Elaborado por:</b><br>
         Yara Lima Cordeiro<br>
         Médica veterinária<br>
