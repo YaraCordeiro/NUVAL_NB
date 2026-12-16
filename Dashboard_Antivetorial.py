@@ -106,6 +106,8 @@ st.markdown(
         <span style="font-size: 13px; font-weight: 800; display: block;">Secretaria de Estado de Saúde do Distrito Federal</span>
         <span style="font-size: 12px; font-weight: 800; display: block;">Subsecretaria de Vigilância em Saúde</span>
         <span style="font-size: 12px; font-weight: 800; display: block;">Diretoria de Vigilância Ambiental em Saúde</span>
+        <span style="font-size: 11px; font-weight: 800; display: block;">Gerência de Vigilância Ambiental de Vetores e Animais Peçonhentos de Ações de Campo</span>
+        <span style="font-size: 11px; font-weight: 800; display: block;">Núcleo Regional de Vigilância Ambiental do Núcleo Bandeirante</span>
     </div>
 """,
     unsafe_allow_html=True,
@@ -1128,36 +1130,40 @@ with c_pe4:
 
 # Diagrama de Dispersão
 st.header("IMÓVEIS VISITADOS POR AGENTE/ DIA (PADRÃO: 20/DIA)")
-df_disp_base = df[(df["Agente"] != "Não Informado") & df["dt_evento"].notna() & df["Dias Trabalhados"].notna()]
+df_disp_base = df[(df["Agente"] != "Não Informado") & df["dt_evento"].notna()]
 if len(df_disp_base) > 0:
-    # um ponto por agente em cada dia trabalhado: x = Dias Trabalhados, y = Total Imóveis do dia
+    # um ponto por agente, dentro do filtro selecionado:
+    #   x = dias trabalhados no período (datas distintas com lançamento) | y = média de imóveis visitados por dia nesse período
     df_disp_ag = (
         df_disp_base.assign(Data=df_disp_base["dt_evento"].dt.normalize())
-        .groupby(["Agente", "Data"], as_index=False)
-        .agg(**{"Dias Trabalhados": ("Dias Trabalhados", "max"), "Total Imóveis": ("Total Imóveis", "sum")})
+        .groupby("Agente", as_index=False)
+        .agg(**{"Dias Trabalhados": ("Data", "nunique"), "Total Imóveis": ("Total Imóveis", "sum")})
     )
+    df_disp_ag["Média de Imóveis Visitados / Dia"] = (df_disp_ag["Total Imóveis"] / df_disp_ag["Dias Trabalhados"]).round(1)
 
     fig_disp = px.scatter(
-        df_disp_ag, x="Dias Trabalhados", y="Total Imóveis",
-        hover_data={"Agente": True, "Data": "|%d/%m/%Y"},
+        df_disp_ag, x="Dias Trabalhados", y="Média de Imóveis Visitados / Dia",
+        hover_data={"Agente": True, "Dias Trabalhados": True, "Total Imóveis": ":,.0f", "Média de Imóveis Visitados / Dia": ":.1f"},
         color_discrete_sequence=[HEX_PRIMARY],
-        title="Imóveis visitados por agente por dia"
+        title="Média de imóveis visitados por agente no período filtrado"
     )
+    fig_disp.update_traces(marker=dict(size=10, opacity=0.8))
     fig_disp.add_hline(
         y=20, line_dash="solid", line_color="red",
         annotation_text="média de visita/agente/dia (20)", annotation_position="top left"
     )
 
-    max_val_y = max(df_disp_ag["Total Imóveis"].max(), 40)
+    max_val_y = max(df_disp_ag["Média de Imóveis Visitados / Dia"].max(), 40)
+    max_dias = int(df_disp_ag["Dias Trabalhados"].max())
     fig_disp.update_layout(
         paper_bgcolor=PLOT_BG, plot_bgcolor=PLOT_BG,
         font=dict(color=HEX_TEXT, weight="bold"),
-        xaxis=dict(title="Dias trabalhados"),
-        yaxis=dict(title="Imóveis visitados (Total Imóveis)", dtick=20, range=[0, max_val_y + 10]),
+        xaxis=dict(title="Dias trabalhados no período", tickformat="d", dtick=1 if max_dias <= 31 else None, range=[0, max_dias + 1]),
+        yaxis=dict(title="Média de imóveis visitados por dia", dtick=20, range=[0, max_val_y + 10]),
     )
     st.plotly_chart(fig_disp, use_container_width=True)
 else:
-    st.info("Sem dados de Dias Trabalhados para o filtro selecionado.")
+    st.info("Sem dados para o filtro selecionado.")
 
 st.markdown("---")
 
