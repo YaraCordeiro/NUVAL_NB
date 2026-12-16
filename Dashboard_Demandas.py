@@ -264,7 +264,9 @@ st.markdown("---")
 # ----------------------------------------------------
 hoje = agora().date()
 DATAS = ["sol_ini", "sol_fim", "insp_ini", "insp_fim"]
-PADRAO = {k: (hoje.replace(day=1) if k.endswith("ini") else hoje) for k in DATAS}
+# Solicitação começa sem filtro; inspeção começa no mês atual (dia 1 até hoje)
+PADRAO = {k: (None if k.startswith("sol") else (hoje.replace(day=1) if k.endswith("ini") else hoje))
+          for k in DATAS}
 LISTAS = {"nurv": [], "ra": [], "motivo": [], "coleta": [], "acidente": []}
 PADRAO.update(LISTAS)
 
@@ -306,9 +308,14 @@ def limpar_filtros():
         st.session_state["a_" + k] = copia(v)
 
 
+def limpar_data(k):
+    st.session_state["w_" + k] = None
+
+
 def calendario(rotulo, k):
     st.date_input(rotulo, key="w_" + k, format="DD/MM/YYYY",
                   min_value=date(2019, 1, 1), max_value=max(hoje, st.session_state["w_" + k] or hoje))
+    st.button("✖ Limpar", key="limpar_" + k, on_click=limpar_data, args=(k,))
 
 
 def multi(rotulo, k):
@@ -345,12 +352,16 @@ with st.expander("🔍 FILTROS DE PESQUISA", expanded=True):
         st.button("🧹 Limpar todos os filtros", on_click=limpar_filtros, width="stretch")
 
 f = {k: st.session_state["a_" + k] for k in PADRAO}
-for k in DATAS:  # calendário apagado volta ao padrão
-    f[k] = f[k] or PADRAO[k]
 
 
 def periodo(coluna, ini, fim):
-    return (df_raw[coluna] >= pd.Timestamp(ini)) & (df_raw[coluna] < pd.Timestamp(fim) + pd.Timedelta(days=1))
+    """Cada ponta é opcional: calendário vazio = sem limite."""
+    ok = pd.Series(True, index=df_raw.index)
+    if ini:
+        ok &= df_raw[coluna] >= pd.Timestamp(ini)
+    if fim:
+        ok &= df_raw[coluna] < pd.Timestamp(fim) + pd.Timedelta(days=1)
+    return ok
 
 
 mask = periodo(COL_SOLICITACAO, f["sol_ini"], f["sol_fim"])
@@ -365,13 +376,15 @@ if f["motivo"]:  # qualquer um dos motivos escolhidos
 df = df_raw[mask.fillna(False).astype(bool)]
 
 
-def br(d):
-    return d.strftime("%d/%m/%Y")
+def texto_periodo(nome, ini, fim):
+    if not ini and not fim:
+        return f"{nome}: sem filtro"
+    return f"{nome}: {ini.strftime('%d/%m/%Y') if ini else 'início'} a {fim.strftime('%d/%m/%Y') if fim else 'hoje'}"
 
 
 st.caption(
-    f"Filtro aplicado: solicitação de {br(f['sol_ini'])} a {br(f['sol_fim'])}; "
-    f"inspeção de {br(f['insp_ini'])} a {br(f['insp_fim'])} (inclui registros sem data de inspeção)."
+    "Filtro aplicado: " + texto_periodo("solicitação", f["sol_ini"], f["sol_fim"]) + "; "
+    + texto_periodo("inspeção", f["insp_ini"], f["insp_fim"]) + " (inclui registros sem data de inspeção)."
 )
 if any(st.session_state["w_" + k] != st.session_state["a_" + k] for k in PADRAO):
     st.caption("⚠️ Há alterações ainda não aplicadas: clique em **Filtrar**.")
